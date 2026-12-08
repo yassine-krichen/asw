@@ -1,0 +1,15 @@
+version: '3'
+
+tasks:
+  run:
+    desc: Switch Codex account and launch Codex (args after --, e.g. -- codex resume)
+    # Codex must start in the folder the task was called from, not in this project.
+    dir: '{{.USER_WORKING_DIR}}'
+    interactive: true
+    cmds:
+      - python "{{.TASKFILE_DIR}}/agent_switcher.py" {{.CLI_ARGS}}
+
+  test:
+    desc: Run the unit tests (temp folders and dummy tokens only)
+    cmds:
+      - python -m unittest -v
