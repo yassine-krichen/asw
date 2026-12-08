@@ -8,7 +8,7 @@
   ![Platform](https://img.shields.io/badge/platform-Windows%2011-15181E)
   ![Python](https://img.shields.io/badge/python-3.14-15181E?logo=python&logoColor=white)
   ![Dependencies](https://img.shields.io/badge/dependencies-none-FF5A1F)
-  ![License](https://img.shields.io/badge/license-PolyForm%20Strict-15181E)
+  ![License](https://img.shields.io/badge/license-MIT-15181E)
 </div>
 
 Using a second account in a coding agent usually means logging out and back in, or keeping a
@@ -145,6 +145,32 @@ ones you no longer need with `cmdkey /delete:<name>`, but leave `_pending` until
 | `CODEX_SWITCHER_EXE` | specific `codex.exe` |
 | `AGY_SWITCHER_EXE` | specific `agy.exe` |
 
+## Next
+
+Planned, not built.
+
+**Session handoff between agents**
+- [ ] One `HANDOFF.md` per project: goal, current state, decisions, next step, files touched. The
+  agent keeps it short and current; the next agent or account reads it first.
+- [ ] `asw` adds the instruction to the project's `AGENTS.md` (check what `agy` reads).
+- [ ] Later: build the handoff from the other agent's transcript. The two session formats stay
+  separate.
+
+**Spend fewer tokens** (opt-in, shown before anything is written)
+- [ ] Offer the [caveman](https://github.com/JuliusBrussee/caveman) skill for terse replies.
+- [ ] Set Codex auto-compaction (`model_auto_compact_token_limit`).
+- [ ] Cap stored tool output (`tool_output_token_limit`), so one long log does not fill the context.
+- [ ] Warn when `AGENTS.md` files grow large: they are loaded into every session.
+- [ ] List MCP servers and skills that are enabled but unused: their descriptions cost context.
+- [ ] Suggest lower reasoning effort for routine work and for subagents.
+- [ ] Find the `agy` equivalents of the settings above.
+- [ ] Measure before and after on the same task, and publish only measured savings.
+
+**More agents**
+- [ ] OpenCode
+- [ ] Claude Code
+- [ ] GitHub Copilot CLI or Kiro CLI, if their logins can be switched safely
+
 ## Tests
 
 ```powershell
@@ -157,7 +183,6 @@ Credential Manager.
 
 ## License
 
-[PolyForm Strict 1.0.0](LICENSE): free to read and use for noncommercial purposes; no
-redistribution or modified versions.
+[MIT](LICENSE)
 
 Built by [Yassine Krichen](https://github.com/yassine-krichen), 2026.
