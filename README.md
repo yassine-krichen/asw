@@ -29,8 +29,12 @@ The hard part is not copying a file. `codex login` and `codex logout` both revok
 is live, so a naive switcher destroys the account it just saved. `asw` never lets either run
 over a stored login.
 
-> Check each provider's terms before using more than one account. Switching accounts to get
-> around usage limits may be treated as abuse.
+> [!IMPORTANT]
+> **This is not a tool for dodging usage limits.** It exists for people who legitimately have
+> separate accounts, such as work and personal, and want one set of sessions and settings. It
+> does not rotate accounts automatically, pool quotas or bypass any restriction. Follow each
+> provider's terms of service. Using extra accounts to get around limits can get them suspended,
+> and the author does not support that use.
 
 ## What it does
 
