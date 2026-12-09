@@ -1,12 +1,12 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-dark.svg">
-    <img src="assets/brand/logo.svg" alt="asw" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/brand/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/brand/logo.svg" alt="asw" width="320">
   </picture>
   <p><em>Switches accounts for Codex CLI and Antigravity CLI. Sessions and settings stay where they are.</em></p>
 
   ![Platform](https://img.shields.io/badge/platform-Windows%2011-15181E)
-  ![Python](https://img.shields.io/badge/python-3.14-15181E?logo=python&logoColor=white)
+  ![Python](https://img.shields.io/badge/python-3.11%2B-15181E?logo=python&logoColor=white)
   ![Dependencies](https://img.shields.io/badge/dependencies-none-FF5A1F)
   ![License](https://img.shields.io/badge/license-MIT-15181E)
 </div>
@@ -51,15 +51,31 @@ over a stored login.
 
 ## Install
 
-Needs Windows 11, Python (tested on 3.14), and the CLIs you want to switch: Codex CLI
+Needs Windows 11, Python 3.11 or newer, and the CLIs you want to switch: Codex CLI
 (`npm install -g @openai/codex`, tested on 0.174.0) and/or Antigravity CLI `agy` (tested on
 1.5.26).
+
+Install Python from [python.org](https://www.python.org/downloads/windows/) or with
+`winget install Python.Python.3.14`, not from the Microsoft Store: the Store build can redirect
+writes under `%LOCALAPPDATA%` into its own package folder, where `asw` and the agents would not
+see the same files.
+
+```powershell
+pipx install asw
+pipx upgrade asw      # later
+```
+
+`pipx` itself: `python -m pip install --user pipx`, then `pipx ensurepath`.
+
+From source instead:
 
 ```powershell
 git clone https://github.com/yassine-krichen/asw.git
 cd asw
 .\install.ps1
 ```
+
+`install.ps1` warns if a pipx copy of `asw` is already installed.
 
 ## Usage
 
@@ -72,6 +88,9 @@ asw codex resume     # everything after "codex" goes to Codex
 asw agy -c           # pick an Antigravity account, continue the last conversation
 asw list             # accounts and their last known quota
 asw auto on          # or off; also an item in the menu
+asw tune             # opt-in: shorter answers, HANDOFF.md, status line, agy model
+asw doctor           # check the setup, with the fix on the same line
+asw --version
 asw --help
 ```
 
@@ -87,7 +106,9 @@ says when the first one resets and shows the normal picker. When a session ends 
 
 - auto off: `asw` prints `asw codex resume <id>` (or `asw agy -c`) to continue elsewhere.
 - auto on: it switches to the best account that has not been tried in this run and continues
-  the same conversation with `codex resume <id>` or `agy -c`. It sends no prompt of its own.
+  the same conversation with `codex resume <id>` or `agy -c`. `agy -c` sends no prompt. The
+  Codex resume sends none either, unless the brief rules from `asw tune` are on: then it carries
+  one fixed line, `Continue where you stopped. Read HANDOFF.md first if it exists.`
   This only happens for a plain start (`asw codex`, `asw codex resume [--last|--all]`,
   `asw agy`, `asw agy -c`); with any other arguments, such as flags, `exec` or a prompt, `asw`
   only prints the hint.
@@ -95,6 +116,54 @@ says when the first one resets and shows the normal picker. When a session ends 
 On first run you are asked to name the login you already have. Use **Add account** for each
 further one, and open the sign-in link in a private browser window so the browser does not reuse
 your current account. For `agy`, sign in and then type `/exit`.
+
+## Tune
+
+`asw tune` is opt-in and off until you use it. It is a numbered menu; every change shows the
+exact text or line first and asks `[y/N]`, and turning an item off shows what will be removed
+and asks again. An agent that is not installed is skipped and reported.
+
+1. **Brief answers + HANDOFF.md.** A marked block in Codex's global instructions
+   (`AGENTS.override.md` if it has content, else `AGENTS.md` in the Codex folder) and an
+   `asw`-owned `agy` plugin folder, `~\.gemini\config\plugins\asw-tune`. The rules: no
+   preamble, short answers, state one assumption instead of stalling, and keep a `HANDOFF.md`
+   (goal, state, decisions, next step, under 40 lines, not committed) that the next session
+   reads first. The block sits between `<!-- asw tune start: ... -->` and
+   `<!-- asw tune end -->`; `asw` only ever edits what is between them and refuses to touch a
+   file with duplicate or unbalanced markers. Turning it off removes the block and the blank line
+   `asw` added; the file's BOM and line endings are kept, and a file that is empty afterwards is
+   deleted. Codex reads only one of the two files, so a block left in the other one is removed
+   too, and the preview names both. The first edit of each file is backed up to
+   `AGENTS.md.bak` or `AGENTS.override.md.bak` in `%LOCALAPPDATA%\CodexSwitcher`. Codex must be
+   closed: `asw` runs the same check as for a switch and refuses otherwise.
+   `asw` deletes the `agy` plugin folder only if it holds nothing but its own two files.
+2. **Terse style.** Adds one more rule to the block: drop articles and filler, keep code,
+   commands, paths and error text exact. Inspired by
+   [caveman](https://github.com/JuliusBrussee/caveman) (MIT); none of its files are copied.
+3. **Codex status line.** Adds `tui.status_line` to `config.toml` (model with reasoning, context
+   remaining, 5-hour limit, weekly limit), marked `# added by asw tune`. The edit is parsed back
+   and refused unless the only difference is that key. If you already set `tui.status_line`, it
+   shows `set by you` and `asw` leaves it alone. `agy` has no status line setting.
+4. **Antigravity model.** Pick the default model for `asw agy` from the live output of
+   `agy models`. `asw agy` then puts `--model <name>` in front of your arguments, unless you pass
+   `--model` or `-m` yourself. `asw` runs `agy models` only while it holds the `agy` lock and
+   `agy` is signed in, so it can never start a sign-in; otherwise it says why it skipped it.
+   `asw doctor` checks the saved name is still offered.
+
+The menu also has a token report: for the newest 20 Codex sessions, the average input, cached,
+output and reasoning tokens per request, split into sessions before and since your last tune
+change. **These are different tasks, not a benchmark.** To measure a change properly, run the
+same task before and after in a clean session and compare. No savings numbers are published here
+because none have been measured yet.
+
+`asw doctor` prints one `ok` or `warn` line per check, with the fix on the same line: Python
+3.11+, Codex found with its version and `cli_auth_credentials_store` (never edited), `agy` found
+with its version and saved model, the data folder and its permissions, leftover login copies
+(names only), another `asw` running, and the tune state. It never prints a token. It changes
+none of your agent settings or logins and does not create or fix the data folder; it only makes
+the lock files it needs inside it. It runs `agy --version` and, if you saved a model and `agy`
+is signed in and not running, `agy models`: official commands that contact Google. `asw` itself
+opens no network connections.
 
 ## How it works
 
@@ -138,6 +207,8 @@ Read this before using it.
 - `asw` opens no network connections itself. After an agy session it runs `agy usage`, which
   asks Google for your quota (official command, no model tokens). Codex quota is read from local
   session files.
+- `asw tune` edits `AGENTS.md`, `config.toml` and an `agy` plugin folder, only after you
+  confirm, and keeps a backup of each file's first version. `asw doctor` changes none of your agent settings or logins.
 - It relies on undocumented behaviour of both CLIs, which an update can change. Resuming a
   session under another account has worked in testing but neither vendor promises it.
 
@@ -160,10 +231,15 @@ nothing. Arguments mentioning that key are refused. API-key auth is not supporte
 |---|---|
 | `accounts.json`, `agy-accounts.json` | names, emails and account IDs, no tokens |
 | `usage-codex.json`, `usage-agy.json` | last quota reading and last use per account, no tokens |
-| `settings.json` | the auto-account switch |
+| `settings.json` | the auto-account switch, the saved `agy` model, when you last tuned |
 | `auth\<name>.json` | saved Codex logins |
 | `auth\_*.json` | spare copies kept so nothing is overwritten silently |
 | `config.toml.bak` | Codex config before the first edit |
+| `AGENTS.md.bak`, `AGENTS.override.md.bak` | each Codex instruction file before the first `asw tune` edit |
+
+`asw tune` also writes outside this folder, only after you confirm: the block in Codex's
+`AGENTS.md`, `tui.status_line` in Codex's `config.toml`, and `plugins\asw-tune` under
+`~\.gemini\config`.
 
 Spare `agy` copies are Credential Manager entries named `AgentSwitcher/agy/_...`. Delete the
 ones you no longer need with `cmdkey /delete:<name>`, but leave `_pending` until you have run
@@ -180,20 +256,15 @@ ones you no longer need with `cmdkey /delete:<name>`, but leave `_pending` until
 Planned, not built.
 
 **Session handoff between agents**
-- [ ] One `HANDOFF.md` per project: goal, current state, decisions, next step, files touched. The
-  agent keeps it short and current; the next agent or account reads it first.
-- [ ] `asw` adds the instruction to the project's `AGENTS.md` (check what `agy` reads).
-- [ ] Later: build the handoff from the other agent's transcript. The two session formats stay
+- [ ] Build the handoff from the other agent's transcript. The two session formats stay
   separate.
 
 **Spend fewer tokens** (opt-in, shown before anything is written)
-- [ ] Offer the [caveman](https://github.com/JuliusBrussee/caveman) skill for terse replies.
-- [ ] Set Codex auto-compaction (`model_auto_compact_token_limit`).
+- [ ] Set Codex auto-compaction (`model_auto_compact_token_limit`), once measured.
 - [ ] Cap stored tool output (`tool_output_token_limit`), so one long log does not fill the context.
 - [ ] Warn when `AGENTS.md` files grow large: they are loaded into every session.
 - [ ] List MCP servers and skills that are enabled but unused: their descriptions cost context.
 - [ ] Suggest lower reasoning effort for routine work and for subagents.
-- [ ] Find the `agy` equivalents of the settings above.
 - [ ] Measure before and after on the same task, and publish only measured savings.
 
 **More agents**
@@ -207,13 +278,15 @@ Planned, not built.
 python -m unittest -v
 ```
 
-155 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
+237 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
 real agents. One test writes and deletes a throwaway `AgentSwitcher-test/<random>` entry in
 Credential Manager. Quota files that are damaged are treated as empty, and the tests check that
 too.
 
-`python smoke_test.py` runs `asw` end to end in a temp folder against a fake Codex: `--help`,
-`list`, `auto on|off` and an automatic switch-and-resume after a limit.
+`python smoke_test.py` runs `asw` end to end in a temp folder against a fake Codex: `--version`,
+`--help`, `list`, `auto on|off`, `tune`, `doctor` and an automatic switch-and-resume after a
+limit. GitHub Actions runs both on Python 3.11 and 3.14, then builds the wheel, installs it in a
+fresh venv and runs `asw --version`.
 
 ## License
 

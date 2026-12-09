@@ -81,14 +81,20 @@ def main() -> int:
         CODEX_HOME=str(root / "codex"),
         LOCALAPPDATA=str(root / "local"),
         APPDATA=str(root / "roaming"),
+        USERPROFILE=str(root / "home"),
         CODEX_SWITCHER_EXE=sys.executable,
+        AGY_SWITCHER_EXE=sys.executable,
         PYTHONPATH=str(fake_dir),
         FAKE_CODEX_STATE=str(state),
     )
     # Real process list or credential store must not matter: nothing here touches either.
     mock.patch.object(switcher, "query_processes", return_value=[]).start()
+    mock.patch.object(switcher, "cred_read", return_value=None).start()  # doctor looks, never writes
     print(f"sandbox: {root}")
 
+    code, text = run_asw("--version")
+    show("asw --version", text)
+    check("--version prints the number", code == 0 and text == f"asw {switcher.__version__}\n")
     show("asw --help", run_asw("--help")[1])
     check("--help exits 0", run_asw("--help")[0] == 0)
     check("unknown command exits 2", run_asw("bogus")[0] == 2)
@@ -167,6 +173,45 @@ def main() -> int:
     code, text = run_asw("list")
     show("asw list", text)
     check("list says auto is off", "Auto account: off" in text)
+
+    print("\n== tune: brief + terse text, the status line; then the auto resume carries a prompt")
+    config_before = '# mine\nmodel = "x"\n'
+    paths.config.write_text(config_before)
+    code, text = run_asw("tune", answers=("1", "y", "2", "y", "3", "y", "5", "6"))
+    show("asw tune  (1 y, 2 y, 3 y, 5, 6)", text)
+    block = paths.codex_instructions.read_text()
+    plugin = paths.agy_tune_dir / "rules" / "AGENTS.md"
+    check("Codex file has the block with both items", "tune start: brief, terse" in block)
+    check("agy plugin has the same block", plugin.exists() and plugin.read_text() == block)
+    check("status line added and marked", "# added by asw tune" in paths.config.read_text())
+    check("token report printed", "not a benchmark" in text)
+    state.write_text(json.dumps({"alice": 10, "bob": 100}))  # sec is live, so it starts and hits
+    usage = json.loads(paths.usage("codex").read_text())
+    for name in usage["accounts"]:
+        usage["accounts"][name]["reading"] = None
+    paths.usage("codex").write_text(json.dumps(usage))
+    before = len(calls_of(state))
+    check("auto on", run_asw("auto", "on")[0] == 0)
+    code, text = run_asw("codex")
+    show("asw codex  (auto on, brief rules on)", text)
+    calls = calls_of(state)[before:]
+    check(
+        "resume carries the HANDOFF prompt",
+        len(calls) == 2 and calls[1][1] == ["resume", calls[0][2], switcher.RESUME_PROMPT],
+    )
+    code, text = run_asw("doctor")
+    show("asw doctor", text)
+    check("doctor prints ok/warn lines", "ok   Python" in text and "tune: brief, terse" in text)
+    check("doctor shows no tokens", "DUMMY" not in text)
+    run_asw("tune", answers=("1", "y", "2", "y", "3", "y", "6"))
+    check("tune off removes the block and the plugin", not paths.codex_instructions.exists()
+          and not paths.agy_tune_dir.exists())
+    # The credential-store line is added by the first switch, not by tune.
+    check(
+        "tune off leaves config.toml as it was (comments kept, no tui table)",
+        '# mine\nmodel = "x"' in paths.config.read_text().replace("\r\n", "\n")
+        and "tui" not in paths.config.read_text(),
+    )
 
     leftovers = [
         p

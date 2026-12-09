@@ -13,3 +13,8 @@ tasks:
     desc: Run the unit tests (temp folders and dummy tokens only)
     cmds:
       - python -m unittest -v
+
+  build:
+    desc: Build the wheel and sdist into dist/ (needs `pip install build`)
+    cmds:
+      - python -m build

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools==84.2.1"]  # pinned; the license-files key needs >=77
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asw"
+dynamic = ["version"]
+description = "Switch accounts for Codex CLI and Antigravity CLI. Sessions and settings stay where they are."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Yassine Krichen" }]
+keywords = ["codex", "antigravity", "agy", "account switcher", "cli"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/yassine-krichen/asw"
+Issues = "https://github.com/yassine-krichen/asw/issues"
+
+[project.scripts]
+asw = "agent_switcher:main"
+
+[tool.setuptools]
+py-modules = ["agent_switcher"]
+
+[tool.setuptools.dynamic]
+version = { attr = "agent_switcher.__version__" }

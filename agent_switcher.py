@@ -14,6 +14,7 @@ import json
 import msvcrt
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -26,11 +27,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-USAGE = "usage: asw [list | auto on|off | codex [args...] | agy [args...]]"
+__version__ = "0.2.0"
+
+USAGE = (
+    "usage: asw [list | auto on|off | tune | doctor | codex [args...] | agy [args...] | --version]"
+)
 HELP = (
     f"{USAGE}\n"
     "  list         accounts with their last known quota\n"
-    "  auto on|off  pick the account with the most headroom, at launch and after a limit"
+    "  auto on|off  pick the account with the most headroom, at launch and after a limit\n"
+    "  tune         opt-in: shorter answers, HANDOFF.md, Codex status line, agy default model\n"
+    "  doctor       check the setup and say how to fix what is off"
 )
 AUTH_CLAIM = "https://api.openai.com/auth"
 STORE_KEY = "cli_auth_credentials_store"
@@ -54,6 +61,8 @@ AGY_PREFIX = "AgentSwitcher/agy/"
 AGY_PENDING = AGY_PREFIX + "_pending"
 # How `agy usage` names its windows; unknown names are shown as they are.
 AGY_WINDOWS = {"weekly": "7d"}
+# Starts with a letter or digit, so a saved value can never look like an option.
+MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}")
 ANTIGRAVITY_EXIT_WAIT_SECONDS = 10
 SESSION_TAIL_BYTES = 4_000_000
 KEYRING_PREFIX = b"go-keyring-base64:"
@@ -66,6 +75,29 @@ class SwitchError(Exception):
 class Paths(NamedTuple):
     codex_home: Path
     data: Path
+    gemini_config: Path
+
+    @property
+    def codex_instructions(self) -> Path:
+        """The file Codex reads global instructions from: the override if it has content."""
+        override = self.codex_home / "AGENTS.override.md"
+        try:
+            if override.read_text("utf-8", errors="replace").strip():
+                return override
+        except OSError:
+            pass
+        return self.codex_home / "AGENTS.md"
+
+    @property
+    def codex_instruction_files(self) -> tuple[Path, Path]:
+        """The file Codex reads, then the other one."""
+        active = self.codex_instructions
+        other = "AGENTS.md" if active.name == "AGENTS.override.md" else "AGENTS.override.md"
+        return active, self.codex_home / other
+
+    @property
+    def agy_tune_dir(self) -> Path:
+        return self.gemini_config / "plugins" / "asw-tune"
 
     @property
     def live_auth(self) -> Path:
@@ -140,7 +172,8 @@ def default_paths() -> Paths:
         raise SwitchError("LOCALAPPDATA is not set")
     home = os.environ.get("CODEX_HOME")
     codex_home = Path(home) if home else Path.home() / ".codex"
-    return Paths(codex_home.absolute(), Path(local, "CodexSwitcher").absolute())
+    gemini_config = Path.home() / ".gemini" / "config"
+    return Paths(codex_home.absolute(), Path(local, "CodexSwitcher").absolute(), gemini_config)
 
 
 # --- files and permissions ---
@@ -409,14 +442,99 @@ def ensure_file_credential_store(paths: Paths) -> None:
         new = tomllib.loads(new_text)
     except ValueError:
         new = None
-    if new != {**old, STORE_KEY: "file"}:
-        raise SwitchError(f"could not edit config.toml safely; it was not changed. {manual}")
+    write_config(paths, raw, new_text, {**old, STORE_KEY: "file"}, manual)
 
-    backup = paths.data / "config.toml.bak"
-    if not backup.exists():
+
+def backup_once(backup: Path, raw: bytes | None) -> None:
+    """Keep the file as it was before asw first edited it."""
+    if raw is not None and not backup.exists():
         atomic_write(backup, raw, private=True)
-    bom = codecs.BOM_UTF8 if raw.startswith(codecs.BOM_UTF8) else b""
+
+
+def write_config(
+    paths: Paths, raw: bytes | None, new_text: str, expected: dict, manual: str = ""
+) -> None:
+    """Write config.toml only if it parses to exactly `expected`."""
+    try:
+        new = tomllib.loads(new_text)
+    except ValueError:
+        new = None
+    if new != expected:
+        raise SwitchError(f"could not edit config.toml safely; it was not changed. {manual}")
+    backup_once(paths.data / "config.toml.bak", raw)
+    bom = codecs.BOM_UTF8 if raw and raw.startswith(codecs.BOM_UTF8) else b""
     atomic_write(paths.config, bom + new_text.encode("utf-8"), private=False)
+
+
+def read_config(paths: Paths) -> tuple[bytes | None, str, dict]:
+    raw = read_optional(paths.config)
+    try:
+        text = (raw or b"").decode("utf-8-sig")
+        return raw, text, tomllib.loads(text)
+    except ValueError:
+        raise SwitchError(f"{paths.config} could not be parsed; not editing it") from None
+
+
+STATUS_FIELDS = ["model-with-reasoning", "context-remaining", "five-hour-limit", "weekly-limit"]
+STATUS_MARK = "# added by asw tune"
+STATUS_LINE = f"status_line = {json.dumps(STATUS_FIELDS)} {STATUS_MARK}"
+STATUS_HEADER = f"[tui] {STATUS_MARK}"
+TUI_HEADER = re.compile(r"\[tui\]\s*(#.*)?")
+
+
+def status_line_state(text: str, doc: dict) -> str:
+    """off, on (the line asw added) or user (set by the user: never touched)."""
+    tui = doc.get("tui")
+    if isinstance(tui, dict) and "status_line" in tui:
+        return "on" if STATUS_LINE in (line.strip() for line in text.splitlines()) else "user"
+    return "off"
+
+
+def table_is_empty(lines: list[str], header: int) -> bool:
+    for line in lines[header + 1 :]:
+        if line.lstrip().startswith("["):
+            return True
+        if line.strip():
+            return False
+    return True
+
+
+def set_status_line(paths: Paths, on: bool) -> None:
+    """Add or remove the Codex status line under [tui]; only the line asw added is removed."""
+    raw, text, old = read_config(paths)
+    state = status_line_state(text, old)
+    if state == "user":
+        raise SwitchError("tui.status_line is set by you in config.toml; not changing it")
+    if (state == "on") == on:
+        return
+    tui = old.get("tui", {})
+    if not isinstance(tui, dict):
+        raise SwitchError("config.toml has a tui entry that is not a table; not changing it")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    if on:
+        header = next((i for i, l in enumerate(lines) if TUI_HEADER.fullmatch(l.strip())), None)
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += newline
+        if header is None:
+            separator = [newline] if text.strip() else []
+            lines += separator + [STATUS_HEADER + newline, STATUS_LINE + newline]
+        else:
+            lines.insert(header + 1, STATUS_LINE + newline)
+        expected = {**old, "tui": {**tui, "status_line": STATUS_FIELDS}}
+    else:
+        del lines[next(i for i, line in enumerate(lines) if line.strip() == STATUS_LINE)]
+        kept = {key: value for key, value in tui.items() if key != "status_line"}
+        expected = {key: value for key, value in old.items() if key != "tui"}
+        header = next((i for i, l in enumerate(lines) if l.strip() == STATUS_HEADER), None)
+        gone = header is not None and table_is_empty(lines, header)
+        if gone:
+            # The table asw created goes too, with the blank line asw put in front of it.
+            start = header - 1 if header > 0 and not lines[header - 1].strip() else header
+            del lines[start : header + 1]
+        if kept or not gone:
+            expected["tui"] = kept
+    write_config(paths, raw, "".join(lines), expected)
 
 
 # --- processes ---
@@ -734,16 +852,41 @@ def resume_args(paths: Paths, args: list[str]) -> list[str]:
 # agy quota comes from `agy usage`, which asks Google; asw opens no network connection itself.
 
 
-def auto_enabled(paths: Paths) -> bool:
+def load_settings(paths: Paths) -> dict:
     try:
-        return json.loads(read_optional(paths.settings) or b"{}").get("auto") is True
-    except (ValueError, AttributeError):
-        return False
+        doc = json.loads(read_optional(paths.settings) or b"{}")
+    except ValueError:
+        return {}
+    return doc if isinstance(doc, dict) else {}
 
 
-def set_auto(paths: Paths, on: bool) -> None:
-    doc = {"version": 1, "auto": on}
-    atomic_write(paths.settings, json.dumps(doc).encode("utf-8"), private=True)
+def save_setting(paths: Paths, key: str, value: object) -> None:
+    """Change one setting and keep the others. None removes it."""
+    settings = {**load_settings(paths), "version": 1}
+    if value is None:
+        settings.pop(key, None)
+    else:
+        settings[key] = value
+    atomic_write(paths.settings, json.dumps(settings).encode("utf-8"), private=True)
+
+
+def auto_enabled(paths: Paths) -> bool:
+    return load_settings(paths).get("auto") is True
+
+
+def agy_model(paths: Paths) -> str | None:
+    """The saved default model. A damaged value is ignored: it ends up on a command line."""
+    model = load_settings(paths).get("agy_model")
+    return model if isinstance(model, str) and MODEL_SLUG.fullmatch(model) else None
+
+
+def with_model(paths: Paths, args: list[str]) -> list[str]:
+    """Add the saved model unless the user chose one."""
+    model = agy_model(paths)
+    chosen = ("-m", "--model")
+    if not model or any(arg in chosen or arg.startswith(("-m=", "--model=")) for arg in args):
+        return args
+    return ["--model", model] + args
 
 
 def window_label(minutes: object) -> str:
@@ -893,23 +1036,39 @@ def agy_reading_in(output: object) -> dict | None:
     return make_reading(None, list(fullest.values()), False)
 
 
-def read_agy_usage() -> dict | None:
-    """Ask `agy usage --json`: no model tokens, no conversation. Any failure gives None."""
-    print("Reading agy usage...")
+def command_output(command: list[str], timeout: int = 60) -> str | None:
+    """Run a command and return its output, or None if it failed. Never asks for input."""
     try:
         # A file, not a pipe: the updater agy leaves behind would keep a pipe open for minutes.
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
-                agy_command() + ["usage", "--json"],
+                command,
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.DEVNULL,
-                timeout=60,
+                timeout=timeout,
             )
             output.seek(0)
             text = output.read().decode("utf-8", errors="replace")
-        return agy_reading_in(json.loads(text)) if result.returncode == 0 else None
-    except (SwitchError, OSError, subprocess.SubprocessError, ValueError):
+        return text if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def agy_output(args: list[str]) -> str | None:
+    try:
+        return command_output(agy_command() + args)
+    except SwitchError:
+        return None
+
+
+def read_agy_usage() -> dict | None:
+    """Ask `agy usage --json`: no model tokens, no conversation. Any failure gives None."""
+    print("Reading agy usage...")
+    text = agy_output(["usage", "--json"])
+    try:
+        return agy_reading_in(json.loads(text)) if text is not None else None
+    except ValueError:
         return None
 
 
@@ -1124,7 +1283,7 @@ def switch_and_launch(paths: Paths, name: str, args: list[str]) -> Session:
             "server-side under a different account is not guaranteed."
         )
     reading, thread = find_codex_reading(paths, started) or (None, "")
-    return finish_session(paths, CODEX, code, reading, ["resume", thread])
+    return finish_session(paths, CODEX, code, reading, codex_resume_args(paths, thread))
 
 
 def add_account(paths: Paths) -> None:
@@ -1440,7 +1599,7 @@ def switch_agy_account(paths: Paths, name: str) -> None:
 
 def switch_and_launch_agy(paths: Paths, name: str, args: list[str]) -> Session:
     switch_agy_account(paths, name)
-    code = run_agy(args)
+    code = run_agy(with_model(paths, args))
     # Before the sync: `agy usage` can refresh the login. Without a login there is nothing to ask.
     reading = read_agy_usage() if agy_email_or_none(cred_read(AGY_LIVE)) else None
     try:
@@ -1527,6 +1686,536 @@ def add_agy_account(paths: Paths) -> None:
         cred_delete(AGY_PENDING)
 
 
+# --- tune and doctor ---
+#
+# Opt-in changes to the agents' own settings. Each one is shown before it is written, and
+# every file is read back: the instruction block through its markers, config.toml by parsing it.
+
+TUNE_RULES = {
+    "brief": [
+        "Be direct. No preamble, no restating the request, no closing summary unless asked.",
+        "Keep answers short: a few sentences or a short list. Show only changed code.",
+        "Do not stall: if something is unclear, state one assumption in a line and continue.",
+        "Keep HANDOFF.md in the project root current at each milestone: goal, current state, "
+        "decisions, next step. Under 40 lines. Do not commit it. When resuming, or starting in "
+        "a project that has HANDOFF.md, read it first.",
+    ],
+    "terse": [
+        "Terse style: drop articles, filler and pleasantries; fragments are fine. Keep code, "
+        "commands, paths and error text exact.",
+    ],
+}
+TUNE_START = re.compile(r"<!-- asw tune start: ([a-z, ]*) -->")
+TUNE_END = "<!-- asw tune end -->"
+RESUME_PROMPT = "Continue where you stopped. Read HANDOFF.md first if it exists."
+TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
+
+
+def tune_block(keys: list[str], newline: str = "\n") -> str:
+    ordered = [key for key in TUNE_RULES if key in keys]
+    lines = [f"<!-- asw tune start: {', '.join(ordered)} -->"]
+    lines += [f"- {rule}" for key in ordered for rule in TUNE_RULES[key]]
+    return newline.join(lines + [TUNE_END]) + newline
+
+
+def tune_markers(lines: list[str]) -> tuple[int, int] | None:
+    """Where asw's block is, None if there is none. Anything odd refuses."""
+    starts = [i for i, line in enumerate(lines) if line.strip().startswith("<!-- asw tune start")]
+    ends = [i for i, line in enumerate(lines) if line.strip() == TUNE_END]
+    if not starts and not ends:
+        return None
+    if len(starts) != 1 or len(ends) != 1 or starts[0] > ends[0]:
+        raise SwitchError(
+            "the asw tune markers in the instruction file are duplicated or unbalanced; "
+            "nothing was changed. Fix or delete them by hand."
+        )
+    return starts[0], ends[0]
+
+
+def tune_keys_in(text: str) -> list[str]:
+    """The items the block in this text carries."""
+    lines = text.splitlines(keepends=True)
+    found = tune_markers(lines)
+    header = TUNE_START.fullmatch(lines[found[0]].strip()) if found else None
+    names = header[1].split(",") if header else []
+    return [key for key in TUNE_RULES if key in (name.strip() for name in names)]
+
+
+def edit_tune_block(text: str, keys: list[str]) -> str:
+    """The text with asw's block set to `keys`; no keys removes it. "" means nothing is left."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    found = tune_markers(lines)
+    block = tune_block(keys, newline).splitlines(keepends=True) if keys else []
+    if found:
+        start, end = found
+        if keys:
+            ending = lines[end][len(lines[end].rstrip("\r\n")) :]
+            block[-1] = block[-1].rstrip("\r\n") + ending
+            lines[start : end + 1] = block
+        else:
+            del lines[start : end + 1]
+            if start > 0 and not lines[start - 1].strip():
+                del lines[start - 1]  # the blank line asw put in front of the block
+    elif keys:
+        if not text.strip():
+            return "".join(block)
+        if not lines[-1].endswith("\n"):
+            lines[-1] += newline
+        lines += [newline] + block
+    else:
+        return text
+    result = "".join(lines)
+    return result if result.strip() else ""
+
+
+def read_text_file(path: Path) -> tuple[bytes | None, str]:
+    raw = read_optional(path)
+    try:
+        return raw, (raw or b"").decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise SwitchError(f"{path} is not UTF-8; not editing it") from None
+
+
+def codex_tune_keys(paths: Paths) -> list[str]:
+    return tune_keys_in(read_text_file(paths.codex_instructions)[1])
+
+
+def apply_codex_tune(paths: Paths, keys: list[str]) -> None:
+    """Set the block in the file Codex reads and strip it from the other. Under the Codex lock."""
+    active, inactive = paths.codex_instruction_files
+    plans = []
+    # Read and check both files first, so a refusal leaves both untouched.
+    for path, wanted in ((active, keys), (inactive, [])):
+        raw, text = read_text_file(path)
+        new = edit_tune_block(text, wanted)
+        if new != text:
+            plans.append((path, raw, new))
+    for path, raw, new in plans:
+        backup_once(paths.data / f"{path.name}.bak", raw)
+        if not new:
+            path.unlink(missing_ok=True)
+            continue
+        bom = codecs.BOM_UTF8 if raw and raw.startswith(codecs.BOM_UTF8) else b""
+        atomic_write(path, bom + new.encode("utf-8"), private=False)
+
+
+def agy_tune_keys(paths: Paths) -> list[str]:
+    return tune_keys_in(read_text_file(paths.agy_tune_dir / "rules" / "AGENTS.md")[1])
+
+
+def apply_agy_tune(paths: Paths, keys: list[str]) -> None:
+    """Write or remove asw's own agy plugin folder. Call under the agy lock."""
+    folder = paths.agy_tune_dir
+    if keys:
+        manifest = json.dumps({"name": "asw-tune"}).encode("utf-8")
+        atomic_write(folder / "plugin.json", manifest, private=False)
+        rules = tune_block(keys).encode("utf-8")
+        atomic_write(folder / "rules" / "AGENTS.md", rules, private=False)
+        return
+    if not folder.exists():
+        return
+    for leftover in folder.rglob(".tmp-*.tmp"):  # from a write that was killed
+        if TEMP_NAME.fullmatch(leftover.name) and leftover.is_file():
+            leftover.unlink()
+    ours = {folder / "plugin.json", folder / "rules" / "AGENTS.md"}
+    if {path for path in folder.rglob("*") if not path.is_dir()} - ours:
+        raise SwitchError(f"{folder} holds files asw did not write; not removing it")
+    shutil.rmtree(folder)
+
+
+def codex_resume_args(paths: Paths, thread: str) -> list[str]:
+    """Continue the thread; with the brief rules on, tell Codex to read HANDOFF.md first."""
+    try:
+        brief = "brief" in codex_tune_keys(paths)
+    except (SwitchError, OSError):
+        brief = False
+    return ["resume", thread] + ([RESUME_PROMPT] if brief else [])
+
+
+def parse_agy_models(text: str) -> list[tuple[str, str]]:
+    """`agy models` prints a notice, then one `slug<TAB>name` line per model."""
+    models = []
+    for line in text.splitlines():
+        slug, _, name = line.partition("\t")
+        if name.strip() and MODEL_SLUG.fullmatch(slug.strip()):
+            models.append((slug.strip(), name.strip()))
+    return models
+
+
+def agy_models() -> list[tuple[str, str]] | None:
+    """The models agy offers right now, or None if it cannot be asked."""
+    text = agy_output(["models"])
+    return (parse_agy_models(text) if text is not None else None) or None
+
+
+def session_tokens(path: Path) -> tuple[dict[str, int], int] | None:
+    """A session's final token totals and how many requests it made; None without usage info."""
+    totals, requests = None, 0
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if '"token_count"' not in line:
+                continue
+            try:
+                event = json.loads(line)
+                usage = event["payload"]["info"]["total_token_usage"]
+                if event["type"] != "event_msg" or event["payload"]["type"] != "token_count":
+                    continue
+                totals = {field: int(usage[field]) for field in TOKEN_FIELDS}
+            except (ValueError, KeyError, TypeError):
+                continue
+            requests += 1
+    return (totals, requests) if totals else None
+
+
+def codex_token_report(paths: Paths, tuned_at: float | None) -> list[dict]:
+    """Average tokens per request over the newest 20 sessions, split at the last tune change."""
+    files = paths.codex_home.glob("sessions/*/*/*/rollout-*.jsonl")
+    try:
+        newest = sorted(((f.stat().st_mtime, f) for f in files), reverse=True)[:20]
+    except OSError:
+        return []
+    groups = {"since last change": [], "before last change": []} if tuned_at else {"all": []}
+    for modified, path in newest:
+        try:
+            found = session_tokens(path)
+        except OSError:
+            continue
+        if found:
+            if not tuned_at:
+                key = "all"
+            else:
+                key = "since last change" if modified >= tuned_at else "before last change"
+            groups[key].append(found)
+    report = []
+    for label, sessions in groups.items():
+        requests = sum(count for _, count in sessions)
+        if requests:
+            average = {f: sum(t[f] for t, _ in sessions) // requests for f in TOKEN_FIELDS}
+            counts = {"label": label, "sessions": len(sessions), "requests": requests}
+            report.append(counts | average)
+    return report
+
+
+def token_report_lines(report: list[dict]) -> list[str]:
+    lines = ["Tokens per request, newest 20 Codex sessions (different tasks, not a benchmark)"]
+    for group in report:
+        lines.append(
+            f"  {group['label']} ({group['sessions']} sessions, {group['requests']} requests): "
+            f"input {group['input_tokens']:,} (cached {group['cached_input_tokens']:,}), "
+            f"output {group['output_tokens']:,}, reasoning {group['reasoning_output_tokens']:,}"
+        )
+    return lines if report else lines + ["  no Codex session with usage numbers yet"]
+
+
+def installed(command: Callable[[], list[str]]) -> bool:
+    try:
+        command()
+    except SwitchError:
+        return False
+    return True
+
+
+def mark_tuned(paths: Paths) -> None:
+    save_setting(paths, "tuned_at", datetime.now().isoformat(timespec="seconds"))
+
+
+def confirm() -> bool:
+    return input("Apply? [y/N] ").strip().lower() == "y"
+
+
+def tune_keys(paths: Paths) -> list[str] | None:
+    """Which text items are on, from the first installed agent; None if neither is installed."""
+    if installed(codex_command):
+        return codex_tune_keys(paths)
+    return agy_tune_keys(paths) if installed(agy_command) else None
+
+
+def toggle_text_item(paths: Paths, item: str) -> None:
+    current = tune_keys(paths)
+    if current is None:
+        print("Neither Codex nor Antigravity was found; nothing to change.")
+        return
+    keys = [key for key in TUNE_RULES if (key in current) != (key == item)]
+    targets = []
+    for agent, files in (
+        (CODEX, str(paths.codex_instructions)),
+        (AGY, str(paths.agy_tune_dir / "rules" / "AGENTS.md")),
+    ):
+        if installed(codex_command if agent is CODEX else agy_command):
+            targets.append(agent)
+            print(f"{agent.title}: {files}")
+            other = paths.codex_instruction_files[1]
+            if agent is CODEX and tune_keys_in(read_text_file(other)[1]):
+                print(f"{agent.title}: {other} (an asw block there is removed too)")
+        else:
+            print(f"{agent.title}: not found, skipped.")
+    print("\nThis block will be written:" if keys else "\nThis block will be removed:")
+    print(tune_block(keys or current))
+    if not confirm():
+        return
+    if CODEX in targets:
+        with single_instance(paths, "codex"):
+            ensure_codex_not_running(paths)  # Codex may rewrite its files while it runs
+            apply_codex_tune(paths, keys)
+    if AGY in targets:
+        with single_instance(paths, "agy"):
+            apply_agy_tune(paths, keys)
+    mark_tuned(paths)
+    print("Done.")
+
+
+def toggle_status_line(paths: Paths) -> None:
+    print("Antigravity has no status line setting; this is Codex only.")
+    if not installed(codex_command):
+        print("Codex not found; skipped.")
+        return
+    _, text, doc = read_config(paths)
+    state = status_line_state(text, doc)
+    if state == "user":
+        print("tui.status_line is set by you in config.toml; asw does not change it.")
+        return
+    print(f"\n{paths.config}:")
+    if state == "on":
+        print(f"This line will be removed:\n{STATUS_LINE}")
+    else:
+        print(f"This line will be added under [tui]:\n{STATUS_LINE}")
+    if confirm():
+        with single_instance(paths, "codex"):
+            ensure_codex_not_running(paths)
+            set_status_line(paths, state == "off")
+        mark_tuned(paths)
+        print("Done.")
+
+
+def models_if_safe(paths: Paths) -> tuple[list[tuple[str, str]] | None, str]:
+    """`agy models`, only while holding the agy lock and only when agy is signed in.
+
+    Without a login agy would start a sign-in, which asw must never trigger. The second
+    value says why there are no models.
+    """
+    try:
+        with single_instance(paths, "agy"):
+            try:
+                signed_in = agy_email_or_none(cred_read(AGY_LIVE)) is not None
+            except SwitchError:
+                signed_in = False
+            if not signed_in:
+                return None, "not signed in"
+            models = agy_models()
+    except SwitchError:
+        return None, "skipped, asw agy is running"
+    return (models, "") if models else (None, "could not read `agy models`")
+
+
+def choose_agy_model(paths: Paths) -> None:
+    if not installed(agy_command):
+        print("Antigravity not found; skipped.")
+        return
+    print("Asking `agy models`...")
+    models, note = models_if_safe(paths)
+    if models is None:
+        print(f"{note[:1].upper()}{note[1:]}; nothing changed.")
+        return
+    options = [f"{slug}  {name}" for slug, name in models]
+    choice = choose("ANTIGRAVITY MODEL", options + ["Not set (agy's own default)", "Back"])
+    if choice is None or choice == len(options) + 1:
+        return
+    slug = models[choice][0] if choice < len(models) else None
+    print(f"{paths.settings}: agy_model will be {slug or 'removed'}.")
+    if slug:
+        print(f"`asw agy` will add --model {slug} unless you pass --model yourself.")
+    if confirm():
+        save_setting(paths, "agy_model", slug)
+        mark_tuned(paths)
+        print("Done.")
+
+
+def tune_menu(paths: Paths) -> None:
+    while True:
+        keys = tune_keys(paths) or []
+        status = "Codex not found"
+        if installed(codex_command):
+            _, text, doc = read_config(paths)
+            status = {"on": "on", "off": "off", "user": "set by you"}[status_line_state(text, doc)]
+        choice = choose(
+            "TUNE (opt-in; every change is shown first)",
+            [
+                f"Brief answers + HANDOFF.md: {'on' if 'brief' in keys else 'off'}",
+                f"Terse style (caveman-like): {'on' if 'terse' in keys else 'off'}",
+                f"Codex status line: {status}",
+                f"Antigravity model: {agy_model(paths) or 'not set'}",
+                "Token report",
+                "Back",
+            ],
+        )
+        if choice is None:
+            continue
+        try:
+            if choice in (0, 1):
+                toggle_text_item(paths, ("brief", "terse")[choice])
+            elif choice == 2:
+                toggle_status_line(paths)
+            elif choice == 3:
+                choose_agy_model(paths)
+            elif choice == 4:
+                tuned_at = iso_to_epoch(load_settings(paths).get("tuned_at"))
+                print("\n" + "\n".join(token_report_lines(codex_token_report(paths, tuned_at))))
+            else:
+                return
+        except SwitchError as error:
+            print(f"Error: {error}")
+
+
+def tool_version(command: list[str]) -> str | None:
+    text = command_output(command + ["--version"], timeout=30)
+    return one_line(text.strip().splitlines()[0], 40) if text and text.strip() else None
+
+
+def acl_is_private(path: Path) -> bool:
+    with tempfile.TemporaryDirectory() as folder:
+        dump = Path(folder, "acl.txt")
+        result = subprocess.run(
+            [str(SYSTEM32 / "icacls.exe"), str(path), "/save", str(dump)], capture_output=True
+        )
+        if result.returncode != 0:
+            raise SwitchError("icacls could not read the permissions")
+        sddl = dump.read_text(encoding="utf-16-le")
+    trustees = re.findall(r"\([^;]*;[^;]*;[^;]*;[^;]*;[^;]*;([^)]+)\)", sddl)
+    return set(trustees) == {current_sid()}
+
+
+def check_python(paths: Paths) -> tuple[str, str]:
+    version = ".".join(map(str, sys.version_info[:3]))
+    if sys.version_info < (3, 11):
+        return "warn", f"Python {version}: asw needs 3.11+. Fix: install it from python.org"
+    return "ok", f"Python {version}"
+
+
+def check_codex(paths: Paths) -> tuple[str, str]:
+    try:
+        command = codex_command()
+    except SwitchError as error:
+        return "warn", f"Codex: {error}"
+    version = tool_version(command) or "version unknown"
+    try:
+        store = read_config(paths)[2].get(STORE_KEY)
+    except SwitchError as error:
+        return "warn", f"Codex {version}: {error}"
+    if store is None:
+        return "ok", f"Codex {version}; {STORE_KEY} not set yet (asw adds it at the first switch)"
+    if store != "file":
+        return "warn", (
+            f'Codex {version}: {STORE_KEY} is not "file", so switching cannot work. '
+            "Fix: set it to \"file\" in config.toml yourself (asw will not)"
+        )
+    return "ok", f"Codex {version}; {STORE_KEY} is file"
+
+
+def check_agy(paths: Paths) -> tuple[str, str]:
+    try:
+        command = agy_command()
+    except SwitchError as error:
+        return "warn", f"agy: {error}"
+    version = tool_version(command) or "version unknown"
+    saved = load_settings(paths).get("agy_model")
+    if saved is None:
+        return "ok", f"agy {version}; model not set (agy's own default)"
+    if agy_model(paths) is None:
+        return "warn", f"agy {version}: the saved model name is not valid. Fix: run `asw tune`"
+    models, note = models_if_safe(paths)
+    if models is None:
+        return "warn", (
+            f"agy {version}: model {saved} is unchecked ({note}). "
+            "Fix: run `asw doctor` again once that is sorted, or rerun `asw tune`"
+        )
+    if saved not in [slug for slug, _ in models]:
+        return "warn", f"agy {version}: model {saved} is no longer offered. Fix: rerun `asw tune`"
+    return "ok", f"agy {version}; model {saved} is offered"
+
+
+def check_data(paths: Paths) -> tuple[str, str]:
+    if not paths.data.is_dir():
+        return "warn", f"{paths.data} is missing. Fix: run `asw list`, it creates it"
+    try:
+        private = acl_is_private(paths.data)
+    except (SwitchError, OSError) as error:
+        return "warn", f"{paths.data}: permissions not checked ({error})"
+    if not private:
+        return "warn", f"{paths.data} is not private. Fix: run `asw list`, it restricts it"
+    return "ok", f"{paths.data} exists and is private"
+
+
+def check_spares(paths: Paths) -> tuple[str, str]:
+    spares = sorted(path.name for path in paths.auth_dir.glob("_*.json"))
+    if paths.pending.exists():
+        spares.append(paths.pending.name)
+    left = []
+    if cred_read(AGY_PENDING) is not None:
+        left.append("the agy login saved as _pending (run `asw agy` to recover it)")
+    if spares:
+        left.append(
+            f"saved Codex login copies {', '.join(spares)} (each may be the only copy of a "
+            f"login: check, then delete from {paths.auth_dir})"
+        )
+    if left:
+        return "warn", "leftover logins: " + "; ".join(left)
+    return "ok", "no leftover login copies"
+
+
+def check_running(paths: Paths) -> tuple[str, str]:
+    if not paths.data.is_dir():
+        return "ok", "no other asw is running (nothing created yet)"
+    busy = []
+    for agent in ("codex", "agy"):
+        try:
+            with single_instance(paths, agent):  # taken and freed at once
+                pass
+        except SwitchError:
+            busy.append(agent)
+    if busy:
+        names = ", ".join(busy)
+        return "warn", f"another asw is running for {names}. Fix: close it before switching"
+    return "ok", "no other asw is running"
+
+
+def check_tune(paths: Paths) -> tuple[str, str]:
+    try:
+        keys = tune_keys(paths)
+        status = None
+        if installed(codex_command):
+            _, text, doc = read_config(paths)
+            status = status_line_state(text, doc)
+    except (SwitchError, OSError) as error:
+        return "warn", f"tune: {error}"
+    parts = [", ".join(keys) if keys else "no instruction block"]
+    parts.append(f"status line {status}" if status else "status line n/a")
+    parts.append(f"agy model {agy_model(paths) or 'not set'}")
+    return "ok", "tune: " + "; ".join(parts)
+
+
+DOCTOR_CHECKS = (
+    check_python,
+    check_codex,
+    check_agy,
+    check_data,
+    check_spares,
+    check_running,
+    check_tune,
+)
+
+
+def doctor(paths: Paths, checks: tuple = DOCTOR_CHECKS) -> int:
+    """One ok/warn line per check. Prints names and versions, never login contents."""
+    for check in checks:
+        try:
+            status, text = check(paths)
+        except (SwitchError, OSError) as error:  # one broken check must not end the report
+            status, text = "warn", f"{check.__name__.removeprefix('check_')}: {error}"
+        print(f"{status:<4} {text}")
+    return 0
+
+
 # --- menus ---
 
 
@@ -1577,7 +2266,7 @@ def run_session(paths: Paths, agent: Agent, name: str, args: list[str]) -> int:
         who = session.owner or name
         hit = f"{who} hit {limit_text(reading, time.time())}"
         if not auto:
-            print(f"{hit}. Continue elsewhere: asw {agent.key} {' '.join(session.resume)}")
+            print(f"{hit}. Continue elsewhere: asw {agent.key} {' '.join(session.resume[:2])}")
             return session.code
         other, _ = pick_by_headroom(paths, agent, skip=tried)
         if other is None:
@@ -1707,7 +2396,7 @@ def main_menu(paths: Paths) -> int:
     while True:
         auto = auto_enabled(paths)
         toggle = f"Auto account: {'on' if auto else 'off'}"
-        options = ["Codex", "Antigravity", "Manage accounts", toggle, "Exit"]
+        options = ["Codex", "Antigravity", "Manage accounts", toggle, "Tune", "Exit"]
         choice = choose("CODING AGENT SWITCHER", options)
         if choice in (0, 1):
             code = (codex_menu if choice == 0 else agy_menu)(paths, [])
@@ -1716,8 +2405,10 @@ def main_menu(paths: Paths) -> int:
         elif choice == 2:
             manage_accounts(paths)
         elif choice == 3:
-            set_auto(paths, not auto)
+            save_setting(paths, "auto", not auto)
         elif choice == 4:
+            tune_menu(paths)
+        elif choice == 5:
             return 0
 
 
@@ -1739,9 +2430,12 @@ def main(argv: list[str] | None = None) -> int:
     if command in ("-h", "--help"):
         print(HELP)
         return 0
+    if command == "--version":
+        print(f"asw {__version__}")
+        return 0
     known = (
         command in (None, "codex", "agy")
-        or (command == "list" and not args)
+        or (command in ("list", "tune", "doctor") and not args)
         or (command == "auto" and args in (["on"], ["off"]))
     )
     if not known:
@@ -1753,14 +2447,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         paths = default_paths()
-        prepare_data_dir(paths)
+        if command != "doctor":  # doctor reports the folder as it is, it does not fix it
+            prepare_data_dir(paths)
         if command is None:
             return main_menu(paths)
         if command == "list":
             list_accounts(paths)
             return 0
+        if command == "tune":
+            tune_menu(paths)
+            return 0
+        if command == "doctor":
+            return doctor(paths)
         if command == "auto":
-            set_auto(paths, args == ["on"])
+            save_setting(paths, "auto", args == ["on"])
             print(f"Auto account: {args[0]}")
             return 0
         code = (codex_menu if command == "codex" else agy_menu)(paths, args)

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -83,6 +84,7 @@ class Base(unittest.TestCase):
             "CODEX_HOME": str(self.root / "codex"),
             "LOCALAPPDATA": str(self.root / "local"),
             "APPDATA": str(self.root / "roaming"),
+            "USERPROFILE": str(self.root / "home"),
             # Safety net: an unpatched launch runs Python, never the real Codex.
             "CODEX_SWITCHER_EXE": sys.executable,
             "AGY_SWITCHER_EXE": sys.executable,
@@ -102,6 +104,8 @@ class Base(unittest.TestCase):
         self.paths = switcher.default_paths()
         self.assertTrue(self.paths.codex_home.is_relative_to(self.root))
         self.assertTrue(self.paths.data.is_relative_to(self.root))
+        # Tune writes agy's plugin folder; it must never reach the real ~/.gemini.
+        self.assertTrue(self.paths.gemini_config.is_relative_to(self.root))
         self.paths.codex_home.mkdir()
         switcher.prepare_data_dir(self.paths)
         self.output = io.StringIO()
@@ -422,7 +426,9 @@ class ConfigTests(Base):
                 self.assertNotIn("DUMMY", str(caught.exception))
 
 
-UNUSED_PATHS = switcher.Paths(Path("no-such-codex-home"), Path("no-such-data"))
+UNUSED_PATHS = switcher.Paths(
+    Path("no-such-codex-home"), Path("no-such-data"), Path("no-such-gemini-config")
+)
 
 
 class ProcessTests(unittest.TestCase):
@@ -550,7 +556,7 @@ class CliTests(Base):
         alice = self.register("a", "alice")
         self.set_live(alice)
         # Manage accounts, pick it, confirm, Back, Exit
-        self.answers("3", "1", "y", "1", "5")
+        self.answers("3", "1", "y", "1", "6")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -771,7 +777,7 @@ class LockTests(Base):
 
         def answer(prompt):
             self.assert_free("codex", "agy")
-            return "5"
+            return "6"
 
         self.patch(mock.patch("builtins.input", side_effect=answer))
 
@@ -880,7 +886,7 @@ class StaleTempTests(Base):
             ]
         for path in stale + kept:
             path.write_bytes(b"DUMMY")
-        self.answers("5", "2", "2")  # Exit the main menu, Back from agy, Back from Codex
+        self.answers("6", "2", "2")  # Exit the main menu, Back from agy, Back from Codex
 
         self.assertEqual(switcher.main([]), 0)
         self.assertEqual(switcher.main(["agy"]), 0)
@@ -1338,7 +1344,7 @@ class AgyCliTests(AgyBase):
         codex = self.register("c", "carol")
         self.set_live_agy(self.register_agy("g", "alice"))
         # Manage accounts, remove the Antigravity entry, Back, Exit
-        self.answers("3", "2", "y", "2", "5")
+        self.answers("3", "2", "y", "2", "6")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -1351,7 +1357,7 @@ class AgyCliTests(AgyBase):
         self.assertEqual(self.snapshot("c"), codex)
 
     def test_main_menu_opens_the_antigravity_menu(self):
-        self.answers("2", "2", "5")  # Antigravity, Back, Exit
+        self.answers("2", "2", "6")  # Antigravity, Back, Exit
         self.assertEqual(switcher.main([]), 0)
         self.assertIn("ANTIGRAVITY", self.output.getvalue())
 
@@ -1431,7 +1437,7 @@ class AclTests(Base):
 
     def test_switcher_files_are_accessible_to_the_current_user_only(self):
         self.register("a", "alice")
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         switcher.record_usage(self.paths, "codex", "a", None)
         self.paths.config.write_text('model = "x"\n')
         switcher.ensure_file_credential_store(self.paths)
@@ -1798,7 +1804,7 @@ class AutoAccountTests(QuotaBase):
             self.assertFalse(switcher.auto_enabled(self.paths), content)
 
     def test_the_main_menu_toggles_it(self):
-        self.answers("4", "4", "5")  # on, off, Exit
+        self.answers("4", "4", "6")  # on, off, Exit
         self.assertEqual(switcher.main([]), 0)
         text = self.output.getvalue()
         self.assertLess(text.index("Auto account: off"), text.index("Auto account: on"))
@@ -1808,7 +1814,7 @@ class AutoAccountTests(QuotaBase):
         self.two_accounts()
         self.preset("a", make_reading(10))
         self.preset("b", make_reading(3))
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         calls = self.fake_codex({"a": 5, "b": 5})
         ask = self.answers()
 
@@ -1821,7 +1827,7 @@ class AutoAccountTests(QuotaBase):
     def test_an_account_without_a_reading_counts_as_free(self):
         self.two_accounts()
         self.preset("a", make_reading(10))
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         calls = self.fake_codex({"a": 5, "b": 5})
         self.answers()
         switcher.main(["codex"])
@@ -1833,7 +1839,7 @@ class AutoAccountTests(QuotaBase):
         soon, later = time.time() + 3600, time.time() + 7200
         self.preset("a", make_reading(100, resets=later))
         self.preset("b", make_reading(100, resets=soon))
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         run = self.patch(mock.patch.object(switcher, "run_codex"))
         self.answers("4")  # Back
 
@@ -1877,7 +1883,7 @@ class LimitHandlingTests(QuotaBase):
         self.two_accounts()
         self.preset("a", make_reading(10))
         self.preset("b", make_reading(50))
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         calls = self.fake_codex({"a": 100, "b": 20})
         self.answers()
 
@@ -1892,7 +1898,7 @@ class LimitHandlingTests(QuotaBase):
     def test_each_account_is_tried_once_and_then_it_stops(self):
         self.two_accounts()
         self.register("c", "carol")
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         calls = self.fake_codex({"a": 100, "b": 100, "c": 100})
         self.answers()
 
@@ -1903,7 +1909,7 @@ class LimitHandlingTests(QuotaBase):
 
     def test_only_a_plain_start_is_continued_automatically(self):
         self.two_accounts()
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         calls = self.fake_codex({"a": 100, "b": 1})
         self.answers()
         for args in (
@@ -1929,7 +1935,7 @@ class LimitHandlingTests(QuotaBase):
 
     def test_plain_resume_forms_are_continued_automatically(self):
         self.two_accounts()
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         for args in ([], ["resume"], ["resume", "--last"], ["resume", "--all"]):
             with self.subTest(args=args):
                 calls = self.fake_codex({"a": 100, "b": 1})
@@ -1988,7 +1994,7 @@ class AgyQuotaTests(QuotaBase, AgyBase):
     def test_with_auto_a_limit_continues_the_last_conversation_elsewhere(self):
         self.preset("a", make_reading(10), agent="agy")
         self.preset("b", make_reading(50), agent="agy")
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         calls = []
 
         def run(args):
@@ -2006,7 +2012,7 @@ class AgyQuotaTests(QuotaBase, AgyBase):
         self.assertIn("a hit its limit. Switching to b and resuming.", self.output.getvalue())
 
     def test_agy_with_a_prompt_or_flags_only_prints_the_hint(self):
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         calls = []
         self.patch(
             mock.patch.object(switcher, "run_agy", side_effect=lambda args: calls.append(args) or 0)
@@ -2026,7 +2032,7 @@ class AgyQuotaTests(QuotaBase, AgyBase):
                 self.assertNotIn("Switching", self.output.getvalue())
 
     def test_agy_continue_forms_are_continued_automatically(self):
-        switcher.set_auto(self.paths, True)
+        switcher.save_setting(self.paths, "auto", True)
         self.patch(mock.patch.object(switcher, "run_agy", return_value=0))
         for args in (["-c"], ["--continue"]):
             with self.subTest(args=args):
@@ -2159,6 +2165,932 @@ class NoNetworkTests(unittest.TestCase):
                 imported.add(node.module.split(".")[0])
         banned = {"urllib", "http", "socket", "ssl", "requests", "httpx", "ftplib", "smtplib"}
         self.assertEqual(imported & banned, set())
+
+
+BRIEF_HEAD = "<!-- asw tune start: brief -->"
+
+
+class TuneBlockTests(unittest.TestCase):
+    def test_inserting_then_removing_restores_the_text_exactly(self):
+        for text in ("abc\n", "abc\r\n", "a\n\nb\n", "abc\n\n", "# notes\r\n\r\nmore\r\n"):
+            with self.subTest(text=text):
+                added = switcher.edit_tune_block(text, ["brief"])
+                self.assertTrue(added.startswith(text))
+                self.assertEqual(switcher.tune_keys_in(added), ["brief"])
+                self.assertEqual(switcher.edit_tune_block(added, []), text)
+
+    def test_the_block_uses_the_files_own_line_endings(self):
+        added = switcher.edit_tune_block("abc\r\n", ["brief"])
+        self.assertEqual(added.count("\n"), added.count("\r\n"))
+        self.assertNotIn("\r", switcher.edit_tune_block("abc\n", ["brief"]))
+
+    def test_a_file_without_a_final_newline_gets_one(self):
+        added = switcher.edit_tune_block("abc", ["brief"])
+        self.assertTrue(added.startswith("abc\n\n" + BRIEF_HEAD))
+        self.assertEqual(switcher.edit_tune_block(added, []), "abc\n")
+
+    def test_an_empty_file_holds_only_the_block_and_removal_leaves_nothing(self):
+        for text in ("", "  \n\n"):
+            added = switcher.edit_tune_block(text, ["brief"])
+            self.assertTrue(added.startswith(BRIEF_HEAD))
+            self.assertEqual(switcher.edit_tune_block(added, []), "")
+
+    def test_changing_the_items_replaces_the_block_in_place(self):
+        text = "before\n\n" + switcher.tune_block(["brief"]) + "\nafter\n"
+        new = switcher.edit_tune_block(text, ["brief", "terse"])
+        self.assertTrue(new.startswith("before\n\n<!-- asw tune start: brief, terse -->"))
+        self.assertTrue(new.endswith("<!-- asw tune end -->\n\nafter\n"))
+        self.assertEqual(new.count("asw tune start"), 1)
+        self.assertEqual(switcher.tune_keys_in(new), ["brief", "terse"])
+        terse_only = switcher.edit_tune_block(new, ["terse"])
+        self.assertNotIn("HANDOFF", terse_only)
+        self.assertIn("Terse style", terse_only)
+
+    def test_the_block_text_is_the_agreed_one(self):
+        lines = switcher.tune_block(["brief", "terse"]).splitlines()
+        self.assertEqual(lines[0], "<!-- asw tune start: brief, terse -->")
+        self.assertEqual(lines[-1], "<!-- asw tune end -->")
+        self.assertEqual(len(lines), 7)
+        self.assertIn("Keep HANDOFF.md in the project root current at each milestone", lines[4])
+        self.assertTrue(lines[5].startswith("- Terse style:"))
+        self.assertNotIn("Terse style", switcher.tune_block(["brief"]))
+
+    def test_unbalanced_or_duplicate_markers_refuse(self):
+        start, end = switcher.tune_block(["brief"]).splitlines()[0], switcher.TUNE_END
+        for label, text in {
+            "start only": f"{start}\nx\n",
+            "end only": f"x\n{end}\n",
+            "two blocks": switcher.tune_block(["brief"]) * 2,
+            "end first": f"{end}\n{start}\n",
+        }.items():
+            for keys in (["brief"], []):
+                with self.subTest(label, keys=keys):
+                    with self.assertRaises(switcher.SwitchError):
+                        switcher.edit_tune_block(text, keys)
+
+
+class CodexInstructionsTests(Base):
+    def block_file(self, name="AGENTS.md") -> Path:
+        return self.paths.codex_home / name
+
+    def test_a_missing_file_is_created_and_removed_again(self):
+        switcher.apply_codex_tune(self.paths, ["brief"])
+        self.assertEqual(switcher.codex_tune_keys(self.paths), ["brief"])
+        self.assertTrue(self.block_file().read_text().startswith(BRIEF_HEAD))
+
+        switcher.apply_codex_tune(self.paths, [])
+
+        self.assertFalse(self.block_file().exists())
+
+    def test_the_override_wins_only_when_it_has_content(self):
+        override = self.block_file("AGENTS.override.md")
+        override.write_text("  \n")
+        self.assertEqual(self.paths.codex_instructions, self.block_file())
+        override.write_text("my override\n")
+        self.assertEqual(self.paths.codex_instructions, override)
+
+        switcher.apply_codex_tune(self.paths, ["brief"])
+
+        self.assertIn(BRIEF_HEAD, override.read_text())
+        self.assertFalse(self.block_file().exists())
+
+    def test_user_text_bom_and_line_endings_survive_a_round_trip(self):
+        bom = b"\xef\xbb\xbf"
+        for label, raw in {
+            "lf": b"# mine\n\nrule one\n",
+            "crlf": b"# mine\r\n\r\nrule one\r\n",
+            "bom": bom + b"# mine\r\nrule one\r\n",
+        }.items():
+            with self.subTest(label):
+                self.block_file().write_bytes(raw)
+                switcher.apply_codex_tune(self.paths, ["brief", "terse"])
+                added = self.block_file().read_bytes()
+                self.assertTrue(added.startswith(raw))
+                self.assertEqual(added.startswith(bom), raw.startswith(bom))
+                if b"\r\n" in raw:
+                    self.assertEqual(added.count(b"\n"), added.count(b"\r\n"))
+
+                switcher.apply_codex_tune(self.paths, [])
+
+                self.assertEqual(self.block_file().read_bytes(), raw)
+
+    def test_the_first_edit_is_backed_up_and_the_backup_is_kept(self):
+        self.block_file().write_bytes(b"original\n")
+        switcher.apply_codex_tune(self.paths, ["brief"])
+        switcher.apply_codex_tune(self.paths, ["brief", "terse"])
+        self.assertEqual((self.paths.data / "AGENTS.md.bak").read_bytes(), b"original\n")
+
+    def test_malformed_markers_and_odd_files_change_nothing(self):
+        broken = b"x\n" + switcher.tune_block(["brief"]).encode() * 2
+        self.block_file().write_bytes(broken)
+        with self.assertRaises(switcher.SwitchError):
+            switcher.apply_codex_tune(self.paths, ["terse"])
+        self.assertEqual(self.block_file().read_bytes(), broken)
+
+        self.block_file().write_bytes(b"\xff\xfe not utf8")
+        with self.assertRaisesRegex(switcher.SwitchError, "not UTF-8"):
+            switcher.apply_codex_tune(self.paths, ["brief"])
+        self.assertEqual(self.block_file().read_bytes(), b"\xff\xfe not utf8")
+
+    def test_resume_gets_the_handoff_prompt_only_with_the_brief_rules_on(self):
+        thread = THREAD_IDS[1]
+        self.assertEqual(switcher.codex_resume_args(self.paths, thread), ["resume", thread])
+        switcher.apply_codex_tune(self.paths, ["terse"])
+        self.assertEqual(len(switcher.codex_resume_args(self.paths, thread)), 2)
+        switcher.apply_codex_tune(self.paths, ["brief"])
+        self.assertEqual(
+            switcher.codex_resume_args(self.paths, thread),
+            ["resume", thread, switcher.RESUME_PROMPT],
+        )
+        self.block_file().write_text("x\n" + switcher.tune_block(["brief"]) * 2)
+        self.assertEqual(len(switcher.codex_resume_args(self.paths, thread)), 2)
+
+
+class AgyPluginTests(Base):
+    def test_the_plugin_folder_holds_a_manifest_and_the_block(self):
+        folder = self.paths.agy_tune_dir
+        self.assertTrue(folder.is_relative_to(self.root))
+        self.assertEqual(folder.parts[-3:], ("config", "plugins", "asw-tune"))
+
+        switcher.apply_agy_tune(self.paths, ["brief", "terse"])
+
+        self.assertEqual(json.loads((folder / "plugin.json").read_text()), {"name": "asw-tune"})
+        rules = (folder / "rules" / "AGENTS.md").read_text()
+        self.assertEqual(rules, switcher.tune_block(["brief", "terse"]))
+        self.assertEqual(switcher.agy_tune_keys(self.paths), ["brief", "terse"])
+
+        switcher.apply_agy_tune(self.paths, ["terse"])
+        self.assertEqual(switcher.agy_tune_keys(self.paths), ["terse"])
+
+        switcher.apply_agy_tune(self.paths, [])
+        self.assertFalse(folder.exists())
+
+    def test_removal_refuses_when_the_folder_holds_anything_else(self):
+        switcher.apply_agy_tune(self.paths, ["brief"])
+        for extra in (
+            self.paths.agy_tune_dir / "notes.txt",
+            self.paths.agy_tune_dir / "rules" / "other.md",
+        ):
+            with self.subTest(extra=extra.name):
+                extra.write_text("mine")
+                with self.assertRaisesRegex(switcher.SwitchError, "not removing"):
+                    switcher.apply_agy_tune(self.paths, [])
+                self.assertEqual(extra.read_text(), "mine")
+                self.assertTrue((self.paths.agy_tune_dir / "plugin.json").exists())
+                extra.unlink()
+
+    def test_removing_a_folder_that_is_not_there_is_fine(self):
+        switcher.apply_agy_tune(self.paths, [])
+        self.assertEqual(switcher.agy_tune_keys(self.paths), [])
+
+
+def toml_state(paths) -> str:
+    _, text, doc = switcher.read_config(paths)
+    return switcher.status_line_state(text, doc)
+
+
+class StatusLineTests(Base):
+    def config(self, text: str | bytes) -> None:
+        self.paths.config.write_bytes(text.encode() if isinstance(text, str) else text)
+
+    def test_a_missing_config_gets_a_marked_tui_table_and_loses_it_again(self):
+        switcher.set_status_line(self.paths, True)
+        doc = tomllib.loads(self.paths.config.read_text())
+        self.assertEqual(doc, {"tui": {"status_line": switcher.STATUS_FIELDS}})
+        self.assertIn("# added by asw tune", self.paths.config.read_text())
+        self.assertEqual(toml_state(self.paths), "on")
+
+        switcher.set_status_line(self.paths, False)
+
+        self.assertEqual(tomllib.loads(self.paths.config.read_text()), {})
+        self.assertEqual(toml_state(self.paths), "off")
+
+    def test_round_trips_keep_comments_and_everything_else(self):
+        cases = {
+            "no tui table": CONFIG_FIXTURE,
+            "no trailing newline": 'model = "x"  # keep me',
+            "tui table first": '# top\n[tui]\ntheme = "dark"  # mine\n\n[p.x]\ntrust = "t"\n',
+            "tui table last": 'model = "x"\n\n[tui]\ntheme = "dark"\n',
+            "only a subtable": "[tui.notifications]\nx = 1\n",
+            "crlf": 'model = "x"\r\n\r\n[tui]\r\ntheme = "dark"\r\n',
+            "bom": '﻿model = "x"\r\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                raw = text.encode("utf-8")
+                self.config(raw)
+                before = tomllib.loads(raw.decode("utf-8-sig"))
+
+                switcher.set_status_line(self.paths, True)
+
+                added = self.paths.config.read_bytes()
+                self.assertEqual(added.startswith(b"\xef\xbb\xbf"), raw.startswith(b"\xef\xbb\xbf"))
+                after = tomllib.loads(added.decode("utf-8-sig"))
+                self.assertEqual(after["tui"]["status_line"], switcher.STATUS_FIELDS)
+                after["tui"].pop("status_line")
+                if not after["tui"]:
+                    del after["tui"]
+                self.assertEqual(after, before)  # the only difference is the one key
+                if b"\r\n" in raw:
+                    self.assertEqual(added.count(b"\n"), added.count(b"\r\n"))
+
+                switcher.set_status_line(self.paths, False)
+
+                restored = self.paths.config.read_bytes()
+                self.assertEqual(tomllib.loads(restored.decode("utf-8-sig")), before, label)
+                if raw.endswith(b"\n"):
+                    self.assertEqual(restored, raw, label)
+
+    def test_a_user_owned_status_line_is_never_touched(self):
+        same_value = f"[tui]\nstatus_line = {json.dumps(switcher.STATUS_FIELDS)}\n"
+        for text in (
+            '[tui]\nstatus_line = ["model"]\n',
+            'tui.status_line = ["model"]\n',
+            same_value,  # the same value without the mark is still the user's
+            '[tui]\nstatus_line = ["model"] # added by asw tune\n',  # a mark on another line
+        ):
+            with self.subTest(text=text):
+                self.config(text)
+                self.assertEqual(toml_state(self.paths), "user")
+                for on in (True, False):
+                    with self.assertRaisesRegex(switcher.SwitchError, "set by you"):
+                        switcher.set_status_line(self.paths, on)
+                self.assertEqual(self.paths.config.read_text(), text)
+
+    def test_unsafe_configs_are_refused_and_left_alone(self):
+        for label, text in {
+            "inline tui": "tui = { theme = 'x' }\n",
+            "tui is not a table": "tui = 5\n",
+            "not toml": "[tui\n",
+        }.items():
+            with self.subTest(label):
+                self.config(text)
+                with self.assertRaises(switcher.SwitchError):
+                    switcher.set_status_line(self.paths, True)
+                self.assertEqual(self.paths.config.read_text(), text)
+
+    def test_setting_twice_or_clearing_when_off_changes_nothing(self):
+        self.config('model = "x"\n')
+        switcher.set_status_line(self.paths, False)
+        self.assertEqual(self.paths.config.read_text(), 'model = "x"\n')
+        switcher.set_status_line(self.paths, True)
+        once = self.paths.config.read_bytes()
+        switcher.set_status_line(self.paths, True)
+        self.assertEqual(self.paths.config.read_bytes(), once)
+
+    def test_the_first_edit_is_backed_up(self):
+        self.config('model = "x"\n')
+        switcher.set_status_line(self.paths, True)
+        self.assertEqual((self.paths.data / "config.toml.bak").read_bytes(), b'model = "x"\n')
+
+    def test_the_status_line_fields_are_the_verified_ids(self):
+        self.assertEqual(
+            switcher.STATUS_FIELDS,
+            ["model-with-reasoning", "context-remaining", "five-hour-limit", "weekly-limit"],
+        )
+
+
+class SettingsAndModelTests(Base):
+    def test_a_setting_change_keeps_the_others(self):
+        switcher.save_setting(self.paths, "auto", True)
+        switcher.save_setting(self.paths, "agy_model", "gemini-4-hydrogen-high")
+        switcher.save_setting(self.paths, "tuned_at", "2026-12-09T10:00:00")
+        switcher.save_setting(self.paths, "auto", False)
+
+        self.assertEqual(
+            json.loads(self.paths.settings.read_text()),
+            {
+                "version": 1,
+                "auto": False,
+                "agy_model": "gemini-4-hydrogen-high",
+                "tuned_at": "2026-12-09T10:00:00",
+            },
+        )
+        switcher.save_setting(self.paths, "agy_model", None)
+        self.assertNotIn("agy_model", switcher.load_settings(self.paths))
+        self.assertIs(switcher.auto_enabled(self.paths), False)
+
+    def test_a_damaged_settings_file_is_replaced_by_the_next_save(self):
+        self.paths.settings.write_text("{oops")
+        switcher.save_setting(self.paths, "auto", True)
+        self.assertTrue(switcher.auto_enabled(self.paths))
+
+    def test_only_valid_model_names_are_used(self):
+        for value in ("--evil", "a b", "", 5, ["x"], "x" * 90, "-m"):
+            with self.subTest(value=value):
+                self.paths.settings.write_text(json.dumps({"agy_model": value}))
+                self.assertIsNone(switcher.agy_model(self.paths))
+                self.assertEqual(switcher.with_model(self.paths, ["-c"]), ["-c"])
+
+    def test_the_model_is_added_unless_the_user_chose_one(self):
+        switcher.save_setting(self.paths, "agy_model", "gemini-4-hydrogen-high")
+        slug = ["--model", "gemini-4-hydrogen-high"]
+        self.assertEqual(switcher.with_model(self.paths, []), slug)
+        self.assertEqual(switcher.with_model(self.paths, ["-c"]), slug + ["-c"])  # before theirs
+        for args in (["--model", "other"], ["--model=other", "-c"], ["-m", "other"], ["-c", "-m=x"]):
+            self.assertEqual(switcher.with_model(self.paths, args), args)
+
+    def test_models_are_read_from_agy_models_output(self):
+        text = (
+            "Fetching available models...\n"
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+            "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+            "no tab here\n"
+            "--bad\tinjected\n"
+        )
+        self.assertEqual(
+            switcher.parse_agy_models(text),
+            [
+                ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+                ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+            ],
+        )
+        with mock.patch.object(switcher, "command_output", return_value=text) as run:
+            self.assertEqual(len(switcher.agy_models()), 2)
+        self.assertEqual(run.call_args.args[0][-1:], ["models"])
+        for output in (None, "Fetching available models...\n"):
+            with mock.patch.object(switcher, "command_output", return_value=output):
+                self.assertIsNone(switcher.agy_models())
+
+
+class AgyModelLaunchTests(QuotaBase, AgyBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.alice = self.register_agy("a", "alice")
+        self.bob = self.register_agy("b", "bob")
+        self.set_live_agy(self.alice)
+        switcher.save_setting(self.paths, "agy_model", "gemini-4-hydrogen-high")
+        self.calls = []
+
+        def run(args):
+            self.calls.append(args)
+            return 0
+
+        self.patch(mock.patch.object(switcher, "run_agy", side_effect=run))
+
+    def test_the_model_is_appended_at_launch(self):
+        self.answers("1")
+        switcher.main(["agy", "-p", "hi"])
+        self.assertEqual(self.calls, [["--model", "gemini-4-hydrogen-high", "-p", "hi"]])
+
+    def test_a_model_in_the_users_args_wins(self):
+        self.answers("1")
+        for args in (["--model", "mine"], ["--model=mine"], ["-m", "mine"], ["-m=mine"]):
+            self.calls.clear()
+            self.answers("1")
+            switcher.main(["agy", *args])
+            self.assertEqual(self.calls, [args])
+
+    def test_plain_form_is_judged_on_the_original_args_and_the_resume_passes_the_model(self):
+        switcher.save_setting(self.paths, "auto", True)
+        self.agy_usage.side_effect = [make_reading(100), make_reading(30)]
+        self.answers()
+
+        switcher.main(["agy", "-c"])
+
+        slug = ["--model", "gemini-4-hydrogen-high"]
+        self.assertEqual(self.calls, [slug + ["-c"], slug + ["-c"]])  # switched and resumed
+        self.assertIn("Switching to b and resuming.", self.output.getvalue())
+
+    def test_a_started_form_with_a_model_flag_still_only_prints_the_hint(self):
+        switcher.save_setting(self.paths, "auto", True)
+        self.agy_usage.return_value = make_reading(100)
+        self.answers()
+        switcher.main(["agy", "--model", "mine"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("Continue elsewhere: asw agy -c", self.output.getvalue())
+
+    def test_signing_in_never_gets_the_model(self):
+        self.patch(mock.patch.object(switcher, "ensure_antigravity_not_running"))
+        self.vault.pop(switcher.AGY_LIVE.lower())
+        with self.assertRaises(switcher.SwitchError):
+            switcher.add_agy_account(self.paths)  # no login appears, so it stops
+        self.assertEqual(self.calls, [[]])
+
+
+def write_token_session(paths, thread, events, modified):
+    folder = paths.codex_home / "sessions" / "2026" / "12" / "09"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"rollout-2026-12-09T10-00-00-{thread}.jsonl"
+    lines = []
+    for event in events:
+        if event is None:
+            info = None
+        else:
+            usage = dict(zip(switcher.TOKEN_FIELDS, event))
+            info = {"total_token_usage": usage, "last_token_usage": {}}
+        body = {"type": "token_count", "info": info, "rate_limits": None}
+        lines.append(json.dumps({"type": "event_msg", "payload": body}))
+        lines.append(json.dumps({"type": "response_item", "payload": {"text": "token_count"}}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.utime(path, (modified, modified))
+
+
+class TokenReportTests(Base):
+    def test_averages_are_split_at_the_last_change(self):
+        now = time.time()
+        tuned = now - 1000
+        newer = [(100, 50, 10, 5), (250, 150, 30, 10), (400, 300, 60, 20)]
+        write_token_session(self.paths, THREAD_IDS[1], newer, now)
+        older = [None, (100, 20, 10, 0), (200, 100, 20, 0)]
+        write_token_session(self.paths, THREAD_IDS[2], older, tuned - 500)
+        write_token_session(self.paths, THREAD_IDS[3], [None, None], now)  # no usage info
+
+        since, before = switcher.codex_token_report(self.paths, tuned)
+
+        self.assertEqual(since["label"], "since last change")
+        self.assertEqual((since["sessions"], since["requests"]), (1, 3))
+        self.assertEqual((since["input_tokens"], since["cached_input_tokens"]), (133, 100))
+        self.assertEqual((since["output_tokens"], since["reasoning_output_tokens"]), (20, 6))
+        self.assertEqual(before["label"], "before last change")
+        self.assertEqual(
+            (before["sessions"], before["requests"], before["input_tokens"]), (1, 2, 100)
+        )
+
+    def test_without_a_change_everything_is_one_group(self):
+        write_token_session(self.paths, THREAD_IDS[1], [(90, 0, 9, 3)], time.time())
+        report = switcher.codex_token_report(self.paths, None)
+        self.assertEqual([group["label"] for group in report], ["all"])
+        self.assertEqual(report[0]["input_tokens"], 90)
+
+    def test_only_the_newest_twenty_sessions_count(self):
+        now = time.time()
+        for number in range(25):
+            write_token_session(self.paths, THREAD_IDS[number], [(10, 0, 1, 0)], now - number)
+        self.assertEqual(switcher.codex_token_report(self.paths, None)[0]["sessions"], 20)
+
+    def test_the_report_says_it_is_not_a_benchmark_and_handles_no_data(self):
+        lines = switcher.token_report_lines([])
+        self.assertIn("different tasks, not a benchmark", lines[0])
+        self.assertIn("no Codex session", lines[1])
+        write_token_session(self.paths, THREAD_IDS[1], [(12345, 1000, 99, 7)], time.time())
+        report = switcher.codex_token_report(self.paths, None)
+        text = "\n".join(switcher.token_report_lines(report))
+        self.assertIn("input 12,345 (cached 1,000), output 99, reasoning 7", text)
+
+
+class TuneMenuTests(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        switcher.cred_write(switcher.AGY_LIVE, make_agy("alice"))  # `agy models` needs a login
+
+    def run_tune(self, *answers: str) -> str:
+        self.answers(*answers)
+        self.assertEqual(switcher.main(["tune"]), 0)
+        return self.output.getvalue()
+
+    def test_a_change_is_shown_first_and_written_only_after_yes(self):
+        text = self.run_tune("1", "y", "1", "n", "6")  # brief on, then try to turn it off: no
+
+        self.assertLess(text.index("This block will be written"), text.index("Done."))
+        self.assertIn(BRIEF_HEAD, text)
+        self.assertIn("Brief answers + HANDOFF.md: on", text)
+        self.assertIn("This block will be removed", text)
+        self.assertEqual(switcher.codex_tune_keys(self.paths), ["brief"])
+        self.assertEqual(switcher.agy_tune_keys(self.paths), ["brief"])
+        self.assertIn("tuned_at", switcher.load_settings(self.paths))
+
+    def test_no_means_nothing_is_written(self):
+        self.run_tune("1", "n", "6")
+        self.assertFalse(self.paths.codex_instructions.exists())
+        self.assertFalse(self.paths.agy_tune_dir.exists())
+        self.assertNotIn("tuned_at", switcher.load_settings(self.paths))
+
+    def test_turning_one_item_off_rewrites_the_block_with_the_other(self):
+        switcher.apply_codex_tune(self.paths, ["brief", "terse"])
+        switcher.apply_agy_tune(self.paths, ["brief", "terse"])
+
+        text = self.run_tune("2", "y", "6")  # terse off
+
+        self.assertIn("This block will be written", text)
+        self.assertEqual(switcher.codex_tune_keys(self.paths), ["brief"])
+        self.assertEqual(switcher.agy_tune_keys(self.paths), ["brief"])
+
+    def test_removing_the_last_item_deletes_the_block_and_the_plugin(self):
+        switcher.apply_codex_tune(self.paths, ["terse"])
+        switcher.apply_agy_tune(self.paths, ["terse"])
+        text = self.run_tune("2", "y", "6")
+        self.assertIn("This block will be removed", text)
+        self.assertFalse(self.paths.codex_instructions.exists())
+        self.assertFalse(self.paths.agy_tune_dir.exists())
+
+    def test_an_agent_that_is_not_installed_is_skipped_and_reported(self):
+        missing = switcher.SwitchError("Antigravity CLI not found")
+        with mock.patch.object(switcher, "agy_command", side_effect=missing):
+            text = self.run_tune("1", "y", "6")
+        self.assertIn("Antigravity: not found, skipped.", text)
+        self.assertEqual(switcher.codex_tune_keys(self.paths), ["brief"])
+        self.assertFalse(self.paths.agy_tune_dir.exists())
+
+    def test_with_no_agent_installed_nothing_is_changed(self):
+        missing = switcher.SwitchError("not found")
+        with mock.patch.object(switcher, "codex_command", side_effect=missing):
+            with mock.patch.object(switcher, "agy_command", side_effect=missing):
+                text = self.run_tune("1", "6")
+        self.assertIn("Neither Codex nor Antigravity was found", text)
+        self.assertIn("Codex status line: Codex not found", text)
+
+    def test_the_status_line_item_adds_and_removes_with_confirmation(self):
+        text = self.run_tune("3", "y", "3", "y", "6")
+        self.assertIn("This line will be added under [tui]", text)
+        self.assertIn("This line will be removed", text)
+        self.assertIn("Antigravity has no status line setting", text)
+        self.assertEqual(toml_state(self.paths), "off")
+
+    def test_a_status_line_set_by_the_user_is_shown_and_not_toggleable(self):
+        mine = '[tui]\nstatus_line = ["model"]\n'
+        self.paths.config.write_text(mine)
+        text = self.run_tune("3", "6")
+        self.assertIn("Codex status line: set by you", text)
+        self.assertIn("asw does not change it", text)
+        self.assertEqual(self.paths.config.read_text(), mine)
+
+    def test_the_model_item_lists_the_live_models_and_stores_the_slug(self):
+        models = [("gemini-4-hydrogen-high", "High"), ("gemini-4-hydrogen-low", "Low")]
+        with mock.patch.object(switcher, "agy_models", return_value=models):
+            text = self.run_tune("4", "2", "y", "6")
+        self.assertIn("gemini-4-hydrogen-high  High", text)
+        self.assertEqual(switcher.agy_model(self.paths), "gemini-4-hydrogen-low")
+        self.assertIn("Antigravity model: gemini-4-hydrogen-low", text)
+
+    def test_the_model_item_can_clear_it_and_survives_a_failing_agy(self):
+        switcher.save_setting(self.paths, "agy_model", "gemini-4-hydrogen-low")
+        models = [("gemini-4-hydrogen-high", "High")]
+        with mock.patch.object(switcher, "agy_models", return_value=models):
+            self.run_tune("4", "2", "y", "6")  # 1 = the model, 2 = Not set
+        self.assertIsNone(switcher.agy_model(self.paths))
+
+        self.output.truncate(0)
+        self.output.seek(0)
+        with mock.patch.object(switcher, "agy_models", return_value=None):
+            text = self.run_tune("4", "6")
+        self.assertIn("Could not read `agy models`", text)
+
+    def test_the_token_report_is_one_of_the_items(self):
+        text = self.run_tune("5", "6")
+        self.assertIn("different tasks, not a benchmark", text)
+
+    def test_a_locked_agent_gives_an_error_and_the_menu_goes_on(self):
+        with switcher.single_instance(self.paths, "codex"):
+            text = self.run_tune("1", "y", "6")
+        self.assertIn("Error: another switcher is running for codex", text)
+        self.assertFalse(self.paths.codex_instructions.exists())
+
+    def test_tune_is_also_in_the_main_menu(self):
+        self.answers("5", "6", "6")  # Tune, Back, Exit
+        self.assertEqual(switcher.main([]), 0)
+        self.assertIn("5. Tune\n6. Exit", self.output.getvalue())
+        self.assertIn("TUNE", self.output.getvalue())
+
+
+class VersionAndHelpTests(Base):
+    def test_version_prints_the_number_and_touches_nothing(self):
+        prepare = self.patch(mock.patch.object(switcher, "prepare_data_dir"))
+        self.assertEqual(switcher.main(["--version"]), 0)
+        self.assertEqual(self.output.getvalue(), f"asw {switcher.__version__}\n")
+        self.assertEqual(switcher.__version__, "0.2.0")
+        prepare.assert_not_called()
+
+    def test_help_lists_every_command(self):
+        self.assertEqual(switcher.main(["--help"]), 0)
+        text = self.output.getvalue()
+        usage = "usage: asw [list | auto on|off | tune | doctor | codex [args...] | agy"
+        self.assertIn(usage, text)
+        self.assertIn("| --version]", text)
+        for command in ("list", "auto on|off", "tune", "doctor"):
+            self.assertRegex(text, rf"(?m)^  {re.escape(command)} ")
+
+    def test_tune_and_doctor_take_no_arguments(self):
+        for argv in (["tune", "x"], ["doctor", "x"]):
+            self.assertEqual(switcher.main(argv), 2)
+
+
+class DoctorTests(AgyBase):
+    def versions(self, text="1.2.3\n"):
+        return self.patch(mock.patch.object(switcher, "command_output", return_value=text))
+
+    def test_every_check_prints_one_line_and_never_a_token(self):
+        self.versions()
+        self.register("a", "alice")
+        self.set_live(make_auth("alice"))
+        self.assertEqual(switcher.main(["doctor"]), 0)
+        text = self.output.getvalue()
+        lines = [line for line in text.splitlines() if line.startswith(("ok", "warn"))]
+        self.assertEqual(len(lines), len(switcher.DOCTOR_CHECKS))
+        self.assertNotIn("DUMMY", text)
+
+    def test_python_check(self):
+        self.assertEqual(switcher.check_python(self.paths)[0], "ok")
+        with mock.patch.object(switcher.sys, "version_info", (3, 10, 0)):
+            self.assertEqual(switcher.check_python(self.paths)[0], "warn")
+
+    def test_codex_found_with_a_version_and_the_store_setting(self):
+        self.versions("codex-cli 0.174.0\n")
+        status, text = switcher.check_codex(self.paths)
+        self.assertEqual(status, "ok")
+        self.assertIn("0.174.0", text)
+        self.assertIn("not set yet", text)
+
+        self.paths.config.write_text('cli_auth_credentials_store = "file"\n')
+        self.assertIn("is file", switcher.check_codex(self.paths)[1])
+
+        keyring = 'cli_auth_credentials_store = "keyring"\n'
+        self.paths.config.write_text(keyring)
+        status, text = switcher.check_codex(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("Fix:", text)
+        self.assertEqual(self.paths.config.read_text(), keyring)  # never edited
+
+    def test_codex_missing_is_a_warning_with_the_fix(self):
+        missing = switcher.SwitchError("Codex CLI not found; install it")
+        with mock.patch.object(switcher, "codex_command", side_effect=missing):
+            status, text = switcher.check_codex(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("install it", text)
+
+    def test_agy_model_is_validated_against_agy_models(self):
+        self.versions("1.5.27\n")
+        self.set_live_agy(make_agy("alice"))
+        self.assertIn("model not set", switcher.check_agy(self.paths)[1])
+        switcher.save_setting(self.paths, "agy_model", "gemini-4-hydrogen-high")
+        offered = [("gemini-4-hydrogen-high", "H")]
+        with mock.patch.object(switcher, "agy_models", return_value=offered):
+            self.assertEqual(switcher.check_agy(self.paths)[0], "ok")
+        with mock.patch.object(switcher, "agy_models", return_value=[("other", "O")]):
+            status, text = switcher.check_agy(self.paths)
+            self.assertEqual(status, "warn")
+            self.assertIn("no longer offered", text)
+            self.assertIn("asw tune", text)
+        with mock.patch.object(switcher, "agy_models", return_value=None):
+            status, text = switcher.check_agy(self.paths)
+            self.assertEqual(status, "warn")
+            self.assertIn("could not read `agy models`", text)
+            self.assertIn("asw tune", text)
+        self.paths.settings.write_text(json.dumps({"agy_model": "--evil"}))
+        self.assertEqual(switcher.check_agy(self.paths)[0], "warn")
+
+    def test_agy_models_is_not_asked_when_no_model_is_saved(self):
+        self.versions()
+        with mock.patch.object(switcher, "agy_models") as ask:
+            switcher.check_agy(self.paths)
+        ask.assert_not_called()
+
+    def test_data_folder_and_leftover_logins(self):
+        self.assertEqual(switcher.check_data(self.paths)[0], "ok")
+        self.assertEqual(switcher.check_spares(self.paths)[0], "ok")
+        (self.paths.auth_dir / "_orphaned-1.json").write_bytes(b"DUMMY-secret")
+        switcher.cred_write(switcher.AGY_PENDING, make_agy("alice"))
+        status, text = switcher.check_spares(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("_orphaned-1.json", text)
+        self.assertIn("asw agy", text)
+        self.assertNotIn("DUMMY", text)
+
+    def test_another_running_asw_is_reported_without_taking_over(self):
+        self.assertEqual(switcher.check_running(self.paths)[0], "ok")
+        with switcher.single_instance(self.paths, "agy"):
+            status, text = switcher.check_running(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("agy", text)
+        self.assertEqual(switcher.check_running(self.paths)[0], "ok")
+
+    def test_tune_state_is_summarised(self):
+        switcher.apply_codex_tune(self.paths, ["brief"])
+        text = switcher.check_tune(self.paths)[1]
+        self.assertIn("brief", text)
+        self.assertIn("status line off", text)
+        self.assertIn("agy model not set", text)
+
+    def test_checks_can_be_injected(self):
+        checks = (lambda paths: ("warn", "x"), lambda paths: ("ok", "y"))
+        self.assertEqual(switcher.doctor(self.paths, checks), 0)
+        self.assertIn("warn x\nok   y\n", self.output.getvalue())
+
+
+class InactiveInstructionFileTests(Base):
+    """Codex reads AGENTS.override.md instead of AGENTS.md once it has content."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.main_file = self.paths.codex_home / "AGENTS.md"
+        self.override = self.paths.codex_home / "AGENTS.override.md"
+
+    def test_the_block_is_stripped_from_the_file_codex_does_not_read(self):
+        mine = b"my rules\n"
+        self.main_file.write_bytes(mine + b"\n" + switcher.tune_block(["brief"]).encode())
+        self.override.write_bytes(b"override rules\n")
+
+        switcher.apply_codex_tune(self.paths, ["terse"])
+
+        self.assertEqual(self.main_file.read_bytes(), mine)
+        self.assertEqual(switcher.tune_keys_in(self.override.read_text()), ["terse"])
+        self.assertTrue(self.override.read_text().startswith("override rules\n"))
+
+    def test_each_file_gets_its_own_backup_once(self):
+        self.main_file.write_bytes(b"main original\n" + switcher.tune_block(["brief"]).encode())
+        self.override.write_bytes(b"override original\n")
+
+        switcher.apply_codex_tune(self.paths, ["brief"])
+        switcher.apply_codex_tune(self.paths, ["brief", "terse"])
+        switcher.apply_codex_tune(self.paths, [])
+
+        data = self.paths.data
+        self.assertTrue((data / "AGENTS.md.bak").read_bytes().startswith(b"main original\n"))
+        self.assertEqual((data / "AGENTS.override.md.bak").read_bytes(), b"override original\n")
+        self.assertEqual(self.override.read_bytes(), b"override original\n")
+        self.assertEqual(self.main_file.read_bytes(), b"main original\n")
+
+    def test_turning_off_cleans_both_files_and_deletes_one_that_held_only_the_block(self):
+        block = switcher.tune_block(["brief"]).encode()
+        self.main_file.write_bytes(block)
+        self.override.write_bytes(b"override rules\n\n" + block)
+
+        switcher.apply_codex_tune(self.paths, [])
+
+        self.assertFalse(self.main_file.exists())
+        self.assertEqual(self.override.read_bytes(), b"override rules\n")
+
+    def test_a_broken_marker_in_either_file_changes_neither(self):
+        broken = b"x\n" + switcher.tune_block(["brief"]).encode() * 2
+        self.main_file.write_bytes(broken)
+        self.override.write_bytes(b"override rules\n")
+        with self.assertRaises(switcher.SwitchError):
+            switcher.apply_codex_tune(self.paths, ["brief"])
+        self.assertEqual(self.main_file.read_bytes(), broken)
+        self.assertEqual(self.override.read_bytes(), b"override rules\n")
+        self.assertFalse((self.paths.data / "AGENTS.override.md.bak").exists())
+
+    def test_the_preview_names_both_files(self):
+        self.main_file.write_bytes(switcher.tune_block(["terse"]).encode())
+        self.override.write_bytes(b"override rules\n")
+        switcher.cred_write(switcher.AGY_LIVE, make_agy("alice"))
+        self.answers("1", "n", "6")
+
+        switcher.main(["tune"])
+
+        text = self.output.getvalue()
+        self.assertIn(f"Codex: {self.override}", text)
+        self.assertIn(f"Codex: {self.main_file} (an asw block there is removed too)", text)
+
+
+class TuneSafetyTests(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        switcher.cred_write(switcher.AGY_LIVE, make_agy("alice"))
+
+    def run_tune(self, *answers: str) -> str:
+        self.answers(*answers)
+        self.assertEqual(switcher.main(["tune"]), 0)
+        return self.output.getvalue()
+
+    def test_a_running_codex_stops_every_codex_file_edit(self):
+        self.processes.return_value = [{"Name": "codex.exe", "ProcessId": 9}]
+        mine = '[tui]\ntheme = "x"\n'
+        self.paths.config.write_text(mine)
+
+        text = self.run_tune("1", "y", "3", "y", "6")
+
+        self.assertEqual(text.count("close Codex first"), 2)
+        self.assertFalse(self.paths.codex_instructions.exists())
+        self.assertEqual(self.paths.config.read_text(), mine)
+        self.assertNotIn("tuned_at", switcher.load_settings(self.paths))
+
+    def test_the_process_check_runs_before_the_first_write(self):
+        order = []
+        real = switcher.apply_codex_tune
+        self.patch(
+            mock.patch.object(
+                switcher, "ensure_codex_not_running", side_effect=lambda paths: order.append("check")
+            )
+        )
+        self.patch(
+            mock.patch.object(
+                switcher,
+                "apply_codex_tune",
+                side_effect=lambda *a: order.append("write") or real(*a),
+            )
+        )
+        self.run_tune("1", "y", "6")
+        self.assertEqual(order, ["check", "write"])
+
+    def test_gemini_config_has_no_default(self):
+        with self.assertRaises(TypeError):
+            switcher.Paths(Path("codex"), Path("data"))
+
+    def test_leftover_temp_files_do_not_block_removing_the_plugin(self):
+        switcher.apply_agy_tune(self.paths, ["brief"])
+        folder = self.paths.agy_tune_dir
+        for leftover in (folder / ".tmp-ab_d1234.tmp", folder / "rules" / ".tmp-abcd1234.tmp"):
+            leftover.write_bytes(b"x")
+
+        switcher.apply_agy_tune(self.paths, [])
+
+        self.assertFalse(folder.exists())
+
+    def test_a_file_that_only_looks_like_a_temp_file_still_blocks_removal(self):
+        switcher.apply_agy_tune(self.paths, ["brief"])
+        mine = self.paths.agy_tune_dir / ".tmp-notes.tmp"
+        mine.write_bytes(b"mine")
+        with self.assertRaisesRegex(switcher.SwitchError, "not removing"):
+            switcher.apply_agy_tune(self.paths, [])
+        self.assertEqual(mine.read_bytes(), b"mine")
+
+    def test_agy_models_is_never_asked_while_asw_agy_runs(self):
+        ask = self.patch(mock.patch.object(switcher, "agy_models", return_value=[("m", "M")]))
+        with switcher.single_instance(self.paths, "agy"):
+            self.assertEqual(
+                switcher.models_if_safe(self.paths), (None, "skipped, asw agy is running")
+            )
+            text = self.run_tune("4", "6")
+        ask.assert_not_called()
+        self.assertIn("Skipped, asw agy is running; nothing changed.", text)
+
+    def test_agy_models_is_never_asked_without_a_login(self):
+        ask = self.patch(mock.patch.object(switcher, "agy_models", return_value=[("m", "M")]))
+        for label, change in (
+            ("none", lambda: self.vault.pop(switcher.AGY_LIVE.lower())),
+            ("unreadable", lambda: switcher.cred_write(
+                switcher.AGY_LIVE, switcher.Credential(b"DUMMY-junk", "u", 2))),
+        ):
+            with self.subTest(label):
+                change()
+                self.assertEqual(switcher.models_if_safe(self.paths), (None, "not signed in"))
+                switcher.cred_write(switcher.AGY_LIVE, make_agy("alice"))
+        ask.assert_not_called()
+        self.vault.pop(switcher.AGY_LIVE.lower())
+        self.assertIn("Not signed in; nothing changed.", self.run_tune("4", "6"))
+
+    def test_agy_models_runs_when_signed_in_and_free_and_the_lock_is_released(self):
+        self.patch(mock.patch.object(switcher, "agy_models", return_value=[("m", "M")]))
+        self.assertEqual(switcher.models_if_safe(self.paths), ([("m", "M")], ""))
+        with switcher.single_instance(self.paths, "agy"):  # free again
+            pass
+
+
+class DoctorHonestyTests(AgyBase):
+    def test_a_busy_or_signed_out_agy_leaves_the_model_unchecked_with_a_warning(self):
+        self.patch(mock.patch.object(switcher, "command_output", return_value="1.5.27\n"))
+        ask = self.patch(mock.patch.object(switcher, "agy_models"))
+        switcher.save_setting(self.paths, "agy_model", "gemini-4-hydrogen-high")
+
+        status, text = switcher.check_agy(self.paths)  # no login yet
+        self.assertEqual(status, "warn")
+        self.assertIn("not signed in", text)
+
+        self.set_live_agy(make_agy("alice"))
+        with switcher.single_instance(self.paths, "agy"):
+            status, text = switcher.check_agy(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("skipped, asw agy is running", text)
+        ask.assert_not_called()
+
+    def test_doctor_does_not_create_or_fix_the_data_folder(self):
+        prepare = self.patch(mock.patch.object(switcher, "prepare_data_dir"))
+        shutil.rmtree(self.paths.data)
+        self.patch(mock.patch.object(switcher, "command_output", return_value="1.0\n"))
+
+        self.assertEqual(switcher.main(["doctor"]), 0)
+
+        prepare.assert_not_called()
+        self.assertFalse(self.paths.data.exists())
+        self.assertIn("is missing", self.output.getvalue())
+
+    def test_a_data_folder_that_is_not_private_is_reported(self):
+        with mock.patch.object(switcher, "acl_is_private", return_value=False):
+            status, text = switcher.check_data(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("not private", text)
+        self.assertEqual(switcher.check_data(self.paths)[0], "ok")
+
+    def test_the_acl_check_sees_a_widened_folder(self):
+        # Give Everyone read access, then see the check notice it.
+        subprocess.run(
+            [str(switcher.SYSTEM32 / "icacls.exe"), str(self.paths.data), "/grant", "*S-1-1-0:R"],
+            capture_output=True,
+            check=True,
+        )
+        self.assertFalse(switcher.acl_is_private(self.paths.data))
+        subprocess.run(
+            [str(switcher.SYSTEM32 / "icacls.exe"), str(self.paths.data), "/remove", "*S-1-1-0"],
+            capture_output=True,
+            check=True,
+        )
+        self.assertTrue(switcher.acl_is_private(self.paths.data))
+
+    def test_one_broken_check_becomes_a_warning_and_the_report_goes_on(self):
+        def broken(paths):
+            raise OSError("disk gone")
+
+        def fine(paths):
+            return "ok", "still here"
+
+        switcher.doctor(self.paths, (broken, fine))
+        self.assertIn("warn broken: disk gone\nok   still here\n", self.output.getvalue())
+
+    def test_check_tune_turns_an_os_error_into_one_warning(self):
+        with mock.patch.object(switcher, "tune_keys", side_effect=PermissionError("denied")):
+            status, text = switcher.check_tune(self.paths)
+        self.assertEqual((status, text), ("warn", "tune: denied"))
 
 
 class ScriptEntryPoint(unittest.TestCase):
