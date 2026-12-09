@@ -22,7 +22,8 @@ CODING AGENT SWITCHER
 1. Codex
 2. Antigravity
 3. Manage accounts
-4. Exit
+4. Auto account: off
+5. Exit
 ```
 
 The hard part is not copying a file. `codex login` and `codex logout` both revoke whatever token
@@ -43,12 +44,16 @@ over a stored login.
   its own list and opens the thread by ID.
 - **Refuses while the agent runs.** A running process can write its token over the swap.
 - **Forwards arguments.** `asw codex exec "Review this project"` runs in the current folder.
+- **Shows quota.** `asw list` and the account pickers show each account's last known usage per
+  limit window.
+- **Optional auto mode.** Off by default. When on, `asw` starts on the account with the most
+  headroom and, when a session ends at its limit, continues it on the next one.
 
 ## Install
 
 Needs Windows 11, Python (tested on 3.14), and the CLIs you want to switch: Codex CLI
 (`npm install -g @openai/codex`, tested on 0.174.0) and/or Antigravity CLI `agy` (tested on
-1.5.25).
+1.5.26).
 
 ```powershell
 git clone https://github.com/yassine-krichen/asw.git
@@ -65,7 +70,27 @@ asw                  # menu
 asw codex            # pick a Codex account, start Codex
 asw codex resume     # everything after "codex" goes to Codex
 asw agy -c           # pick an Antigravity account, continue the last conversation
+asw list             # accounts and their last known quota
+asw auto on          # or off; also an item in the menu
+asw --help
 ```
+
+`asw list` prints one table per agent: the active account is marked `*`, then plan (Codex),
+each window as `7d 98% (resets 2026-12-14 22:51)`, and when the account was last used. A window
+whose reset time has passed shows `reset`; an account never run through `asw` shows
+`no reading yet`. A reading is taken when a session ends, so it is as old as that session.
+
+With **auto on**, `asw codex` and `asw agy` skip the account picker and start on the account
+with the most headroom (100 minus the fullest window that has not reset; no reading counts as
+100; ties go to the live account, then to name order). If every account is at its limit, `asw`
+says when the first one resets and shows the normal picker. When a session ends at its limit:
+
+- auto off: `asw` prints `asw codex resume <id>` (or `asw agy -c`) to continue elsewhere.
+- auto on: it switches to the best account that has not been tried in this run and continues
+  the same conversation with `codex resume <id>` or `agy -c`. It sends no prompt of its own.
+  This only happens for a plain start (`asw codex`, `asw codex resume [--last|--all]`,
+  `asw agy`, `asw agy -c`); with any other arguments, such as flags, `exec` or a prompt, `asw`
+  only prints the hint.
 
 On first run you are asked to name the login you already have. Use **Add account** for each
 further one, and open the sign-in link in a private browser window so the browser does not reuse
@@ -110,7 +135,9 @@ Read this before using it.
 - Saved `agy` logins are in Windows Credential Manager. Any program running as you can read them.
 - Never run `codex login`, `codex logout` or `/logout` in either agent. `asw` refuses to forward
   `login` and `logout`.
-- Nothing is sent anywhere. `asw` makes no network requests of its own.
+- `asw` opens no network connections itself. After an agy session it runs `agy usage`, which
+  asks Google for your quota (official command, no model tokens). Codex quota is read from local
+  session files.
 - It relies on undocumented behaviour of both CLIs, which an update can change. Resuming a
   session under another account has worked in testing but neither vendor promises it.
 
@@ -120,7 +147,8 @@ Read this before using it.
 switching. Codex leaves a background daemon running; if it is the only Codex process left, `asw`
 stops it with `codex app-server daemon stop`, which also ends anything it serves, such as remote
 control. `agy` may take a few seconds to exit after `/exit`, so `asw` waits up to 10 seconds for
-it before refusing. One `asw` per agent can be open at a time. Codex and `agy` can run side by side.
+it before refusing. The `agy.exe --bg-updater` process agy leaves behind uses no login, so it
+is ignored. One `asw` per agent can be open at a time. Codex and `agy` can run side by side.
 
 **Codex configuration.** `asw` adds `cli_auth_credentials_store = "file"` to `config.toml` if it
 is unset, after backing the file up. If it is set to another value, `asw` stops and changes
@@ -131,6 +159,8 @@ nothing. Arguments mentioning that key are refused. API-key auth is not supporte
 | Path | Contents |
 |---|---|
 | `accounts.json`, `agy-accounts.json` | names, emails and account IDs, no tokens |
+| `usage-codex.json`, `usage-agy.json` | last quota reading and last use per account, no tokens |
+| `settings.json` | the auto-account switch |
 | `auth\<name>.json` | saved Codex logins |
 | `auth\_*.json` | spare copies kept so nothing is overwritten silently |
 | `config.toml.bak` | Codex config before the first edit |
@@ -177,9 +207,13 @@ Planned, not built.
 python -m unittest -v
 ```
 
-96 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
+155 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
 real agents. One test writes and deletes a throwaway `AgentSwitcher-test/<random>` entry in
-Credential Manager.
+Credential Manager. Quota files that are damaged are treated as empty, and the tests check that
+too.
+
+`python smoke_test.py` runs `asw` end to end in a temp folder against a fake Codex: `--help`,
+`list`, `auto on|off` and an automatic switch-and-resume after a limit.
 
 ## License
 

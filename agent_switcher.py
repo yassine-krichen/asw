@@ -20,13 +20,18 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-USAGE = "usage: asw [codex [codex args...] | agy [agy args...]]"
+USAGE = "usage: asw [list | auto on|off | codex [args...] | agy [args...]]"
+HELP = (
+    f"{USAGE}\n"
+    "  list         accounts with their last known quota\n"
+    "  auto on|off  pick the account with the most headroom, at launch and after a limit"
+)
 AUTH_CLAIM = "https://api.openai.com/auth"
 STORE_KEY = "cli_auth_credentials_store"
 NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,32}")
@@ -47,7 +52,10 @@ AGY_FIELDS = ("name", "email")
 AGY_LIVE = "gemini:antigravity"
 AGY_PREFIX = "AgentSwitcher/agy/"
 AGY_PENDING = AGY_PREFIX + "_pending"
+# How `agy usage` names its windows; unknown names are shown as they are.
+AGY_WINDOWS = {"weekly": "7d"}
 ANTIGRAVITY_EXIT_WAIT_SECONDS = 10
+SESSION_TAIL_BYTES = 4_000_000
 KEYRING_PREFIX = b"go-keyring-base64:"
 
 
@@ -76,6 +84,13 @@ class Paths(NamedTuple):
         return self.data / "agy-accounts.json"
 
     @property
+    def settings(self) -> Path:
+        return self.data / "settings.json"
+
+    def usage(self, agent: str) -> Path:
+        return self.data / f"usage-{agent}.json"
+
+    @property
     def auth_dir(self) -> Path:
         return self.data / "auth"
 
@@ -99,6 +114,24 @@ class Identity(NamedTuple):
     @property
     def key(self) -> tuple[str, str]:
         return (self.account_id, self.user_id)
+
+
+class Session(NamedTuple):
+    """What a finished agent run left behind."""
+
+    code: int
+    owner: str | None  # the registered account whose login was live at exit
+    reading: dict | None
+    resume: list[str]  # arguments that continue this conversation; empty without a reading
+
+
+class Agent(NamedTuple):
+    key: str
+    title: str
+    plain_forms: list[list[str]]  # the only arguments an automatic resume may replace
+    load: Callable[[Paths], list[dict[str, str]]]
+    live_name: Callable[[Paths, list[dict[str, str]]], str | None]
+    launch: Callable[[Paths, str, list[str]], Session]
 
 
 def default_paths() -> Paths:
@@ -440,13 +473,16 @@ def is_daemon_process(row: dict, paths: Paths) -> bool:
     return os.path.normcase(os.path.realpath(executable)).startswith(root + os.sep)
 
 
-def is_daemon_updater(row: dict, paths: Paths) -> bool:
-    """The daemon's auto-updater outlives `daemon stop` and does not use the login."""
+def command_arguments(row: dict) -> list[str]:
     command = (row.get("CommandLine") or "").strip()
     # Drop the program name, which is quoted if it contains spaces.
     program = re.match(r'"[^"]*"|\S+', command)
-    arguments = command[program.end() :].split() if program else []
-    if arguments[:3] != ["app-server", "daemon", "pid-update-loop"]:
+    return command[program.end() :].split() if program else []
+
+
+def is_daemon_updater(row: dict, paths: Paths) -> bool:
+    """The daemon's auto-updater outlives `daemon stop` and does not use the login."""
+    if command_arguments(row)[:3] != ["app-server", "daemon", "pid-update-loop"]:
         return False
     return is_daemon_process(row, paths)
 
@@ -505,15 +541,27 @@ def is_antigravity_process(row: dict) -> bool:
     return name.startswith("language_server") and name.endswith(".exe") and "antigravity" in path
 
 
+def is_agy_updater(row: dict) -> bool:
+    """agy leaves `agy.exe --bg-updater` running after every session; it uses no login."""
+    executable, local = row.get("ExecutablePath"), os.environ.get("LOCALAPPDATA")
+    if (row.get("Name") or "").lower() != "agy.exe" or not executable or not local:
+        return False
+    folder = os.path.normcase(os.path.realpath(Path(local, "agy")))
+    path = os.path.normcase(os.path.realpath(executable))
+    return path.startswith(folder + os.sep) and command_arguments(row)[:1] == ["--bg-updater"]
+
+
 def running_antigravity_processes() -> list[dict]:
-    return [row for row in query_processes() if is_antigravity_process(row)]
+    return [
+        row for row in query_processes() if is_antigravity_process(row) and not is_agy_updater(row)
+    ]
 
 
 def ensure_antigravity_not_running() -> None:
     """Refuse while Antigravity runs, after giving a just-quit agy time to exit."""
     running = running_antigravity_processes()
-    # agy.exe or its shared background server can outlive /exit by a few seconds. A
-    # failing query raises and refuses, so a re-check never passes by guessing.
+    # agy can outlive /exit by a few seconds. A failing query raises and refuses, so a
+    # re-check never passes by guessing.
     if running:
         print("Waiting for agy to exit...")
     for _ in range(ANTIGRAVITY_EXIT_WAIT_SECONDS):
@@ -523,8 +571,8 @@ def ensure_antigravity_not_running() -> None:
         running = running_antigravity_processes()
     if running:
         raise SwitchError(
-            "close Antigravity first. A lingering agy background server can be stopped from "
-            f"Task Manager or `agy remote-control`. Running: {describe(running)}"
+            "close Antigravity first; a background agy server can be stopped from Task "
+            f"Manager. Running: {describe(running)}"
         )
 
 
@@ -679,6 +727,302 @@ def resume_args(paths: Paths, args: list[str]) -> list[str]:
         print("Invalid choice.")
 
 
+# --- settings and quota ---
+#
+# Quota is shown and used to pick accounts, never to protect a login, so damaged quota files
+# count as empty instead of stopping a switch. Codex quota comes from its local session files.
+# agy quota comes from `agy usage`, which asks Google; asw opens no network connection itself.
+
+
+def auto_enabled(paths: Paths) -> bool:
+    try:
+        return json.loads(read_optional(paths.settings) or b"{}").get("auto") is True
+    except (ValueError, AttributeError):
+        return False
+
+
+def set_auto(paths: Paths, on: bool) -> None:
+    doc = {"version": 1, "auto": on}
+    atomic_write(paths.settings, json.dumps(doc).encode("utf-8"), private=True)
+
+
+def window_label(minutes: object) -> str:
+    """Name a window by its length: 1440 minutes make a day, 60 an hour."""
+    if isinstance(minutes, int) and minutes > 0:
+        if minutes % 1440 == 0:
+            return f"{minutes // 1440}d"
+        if minutes % 60 == 0:
+            return f"{minutes // 60}h"
+    return "?"
+
+
+def window_reset(window: dict, now: float) -> bool:
+    return window["resets_at"] is not None and window["resets_at"] <= now
+
+
+def clean_reading(raw: object) -> dict | None:
+    """Validate a reading from a quota source or from disk; neither is trusted."""
+    try:
+        windows = []
+        for window in raw["windows"]:
+            used, resets = float(window["used"]), window.get("resets_at")
+            if not 0 <= used <= 1e6:
+                raise ValueError
+            windows.append(
+                {
+                    "label": one_line(window["label"], 12),
+                    "used": used,
+                    "resets_at": None if resets is None else float(resets),
+                }
+            )
+        if not windows:
+            raise ValueError
+        plan = raw.get("plan")
+        return {
+            "at": one_line(raw["at"], 25),
+            "plan": one_line(plan, 12) if plan else None,
+            "reached": raw["reached"] is True,
+            "windows": windows,
+        }
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def make_reading(plan: object, windows: list[dict], flagged: bool) -> dict | None:
+    """A reading counts as at its limit if the agent said so or a window is full."""
+    raw = {"at": datetime.now().isoformat(timespec="seconds"), "plan": plan}
+    reading = clean_reading({**raw, "reached": flagged, "windows": windows})
+    now = time.time()
+    if reading and any(w["used"] >= 100 and not window_reset(w, now) for w in reading["windows"]):
+        reading["reached"] = True
+    return reading
+
+
+def codex_reading_in(line: str) -> dict | None:
+    """The rate limits in one session-file line, if it is a token_count event."""
+    if '"token_count"' not in line:
+        return None
+    try:
+        event = json.loads(line)
+        payload = event["payload"]
+        if event["type"] != "event_msg" or payload["type"] != "token_count":
+            return None
+        limits = payload["rate_limits"]
+        windows = [
+            {
+                "label": window_label(window.get("window_minutes")),
+                "used": window.get("used_percent"),
+                "resets_at": window.get("resets_at"),
+            }
+            for window in (limits.get("primary"), limits.get("secondary"))
+            if isinstance(window, dict)
+        ]
+        return make_reading(
+            limits.get("plan_type"), windows, bool(limits.get("rate_limit_reached_type"))
+        )
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def newest_reading(lines: list[str]) -> dict | None:
+    for line in reversed(lines):
+        reading = codex_reading_in(line)
+        if reading:
+            return reading
+    return None
+
+
+def reading_in_file(path: Path) -> dict | None:
+    """Look at the end of a session file first: it can be tens of megabytes."""
+    with path.open("rb") as handle:
+        start = max(0, handle.seek(0, os.SEEK_END) - SESSION_TAIL_BYTES)
+        handle.seek(start)
+        tail = handle.read().decode("utf-8", errors="replace").splitlines()
+    reading = newest_reading(tail[1:] if start else tail)  # the first line may be cut off
+    if reading or not start:
+        return reading
+    return newest_reading(path.read_text("utf-8", errors="replace").splitlines())
+
+
+def find_codex_reading(paths: Paths, since: float) -> tuple[dict, str] | None:
+    """The newest reading in a session file written since `since`, and that session's id."""
+    try:
+        files = paths.codex_home.glob("sessions/*/*/*/rollout-*.jsonl")
+        for modified, path in sorted(((f.stat().st_mtime, f) for f in files), reverse=True):
+            thread = path.stem[-36:]  # rollout-<date>-<thread id>
+            if modified < since:
+                break
+            if not UUID_PATTERN.fullmatch(thread):
+                continue
+            reading = reading_in_file(path)
+            if reading:
+                return reading, thread
+    except OSError:
+        pass
+    return None
+
+
+def iso_to_epoch(value: object) -> float | None:
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def agy_reading_in(output: object) -> dict | None:
+    """Read `agy usage --json` into one window per kind, keeping the most used bucket."""
+    fullest: dict[str, dict] = {}
+    try:
+        for group in output["command"]["data"]["groups"]:
+            for bucket in group["buckets"]:
+                fraction = bucket["remaining_fraction"]
+                if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+                    return None
+                if not 0 <= fraction <= 1:
+                    return None
+                label = AGY_WINDOWS.get(bucket["window"], bucket["window"])
+                window = {
+                    "label": label,
+                    "used": (1 - fraction) * 100,
+                    "resets_at": iso_to_epoch(bucket.get("reset_time")),
+                }
+                if label not in fullest or window["used"] > fullest[label]["used"]:
+                    fullest[label] = window
+    except (KeyError, TypeError, AttributeError):
+        return None
+    return make_reading(None, list(fullest.values()), False)
+
+
+def read_agy_usage() -> dict | None:
+    """Ask `agy usage --json`: no model tokens, no conversation. Any failure gives None."""
+    print("Reading agy usage...")
+    try:
+        # A file, not a pipe: the updater agy leaves behind would keep a pipe open for minutes.
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                agy_command() + ["usage", "--json"],
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+            output.seek(0)
+            text = output.read().decode("utf-8", errors="replace")
+        return agy_reading_in(json.loads(text)) if result.returncode == 0 else None
+    except (SwitchError, OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def load_usage(paths: Paths, agent: str) -> dict[str, dict]:
+    """Saved readings by account name."""
+    try:
+        doc = json.loads(read_optional(paths.usage(agent)) or b"{}")
+        if doc["version"] != 1:
+            return {}
+        return {
+            str(name): {
+                "last_used": str(entry.get("last_used") or ""),
+                "reading": clean_reading(entry.get("reading")),
+            }
+            for name, entry in doc["accounts"].items()
+        }
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def save_usage(paths: Paths, agent: str, accounts: dict[str, dict]) -> None:
+    doc = {"version": 1, "accounts": accounts}
+    atomic_write(paths.usage(agent), json.dumps(doc, indent=2).encode("utf-8"), private=True)
+
+
+def record_usage(paths: Paths, agent: str, name: str, reading: dict | None) -> None:
+    """Note a session on this account. Without a new reading the old one stays."""
+    accounts = load_usage(paths, agent)
+    old = accounts.get(name, {}).get("reading")
+    used = datetime.now().isoformat(timespec="seconds")
+    accounts[name] = {"last_used": used, "reading": reading or old}
+    save_usage(paths, agent, accounts)
+
+
+def forget_usage(paths: Paths, agent: str, name: str) -> None:
+    accounts = load_usage(paths, agent)
+    if accounts.pop(name, None) is not None:
+        save_usage(paths, agent, accounts)
+
+
+def fullest_window(reading: dict, now: float) -> dict | None:
+    """The most used window that has not reset yet."""
+    active = [window for window in reading["windows"] if not window_reset(window, now)]
+    return max(active, key=lambda window: window["used"], default=None)
+
+
+def headroom(entry: dict | None, now: float) -> float:
+    """Percent left in the most used window. No reading counts as all of it."""
+    reading = entry["reading"] if entry else None
+    fullest = fullest_window(reading, now) if reading else None
+    if not fullest:
+        return 100.0
+    return 0.0 if reading["reached"] else 100 - fullest["used"]
+
+
+def best_account(
+    names: list[str], usage: dict[str, dict], live: str | None, now: float
+) -> str | None:
+    """The account with the most headroom; ties go to the live one, then to name order."""
+    ranked = sorted(names, key=lambda n: (-headroom(usage.get(n), now), n != live, n))
+    return ranked[0] if ranked and headroom(usage.get(ranked[0]), now) > 0 else None
+
+
+def quota_text(entry: dict | None, now: float, resets: bool = True) -> str:
+    reading = entry["reading"] if entry else None
+    if not reading:
+        return "no reading yet"
+    parts = []
+    for window in reading["windows"]:
+        if window_reset(window, now):
+            parts.append(f"{window['label']} reset")
+            continue
+        text = f"{window['label']} {window['used']:.0f}%"
+        if resets and window["resets_at"]:
+            text += f" (resets {format_time(window['resets_at'])})"
+        parts.append(text)
+    return ", ".join(parts)
+
+
+def limit_text(reading: dict, now: float) -> str:
+    window = fullest_window(reading, now)
+    if not window:
+        return "its limit"
+    text = f"its {window['label']} limit"
+    return text + (f" (resets {format_time(window['resets_at'])})" if window["resets_at"] else "")
+
+
+def pick_by_headroom(
+    paths: Paths, agent: Agent, skip: Container[str] = ()
+) -> tuple[str | None, str]:
+    """The account with the most headroom and its quota, or None and why there is none."""
+    accounts = agent.load(paths)
+    names = [account["name"] for account in accounts if account["name"] not in skip]
+    usage, now = load_usage(paths, agent.key), time.time()
+    best = best_account(names, usage, agent.live_name(paths, accounts), now)
+    if best:
+        return best, quota_text(usage.get(best), now, resets=False)
+    if not names:
+        return None, ""
+    # Every account has a reading here, or it would have had headroom.
+    resets = [
+        (window["resets_at"], name)
+        for name in names
+        for window in usage[name]["reading"]["windows"]
+        if window["used"] >= 100 and window["resets_at"] and not window_reset(window, now)
+    ]
+    note = f"All {agent.title} accounts are at their limit"
+    if resets:
+        when, name = min(resets)
+        note += f"; first reset: {name} at {format_time(when)}"
+    return None, note
+
+
 # --- switching ---
 
 
@@ -752,8 +1096,23 @@ def switch_account(paths: Paths, name: str) -> None:
         raise
 
 
-def switch_and_launch(paths: Paths, name: str, args: list[str]) -> int:
+def finish_session(
+    paths: Paths, agent: Agent, code: int, reading: dict | None, resume: list[str]
+) -> Session:
+    """Credit the reading to whoever's login is live now; that is not always who was picked."""
+    owner = None
+    try:
+        owner = agent.live_name(paths, agent.load(paths))
+        if owner:
+            record_usage(paths, agent.key, owner, reading)
+    except (SwitchError, OSError) as error:
+        print(f"Warning: could not record usage: {error}")
+    return Session(code, owner, reading, resume if reading else [])
+
+
+def switch_and_launch(paths: Paths, name: str, args: list[str]) -> Session:
     switch_account(paths, name)
+    started = time.time() - 2  # file times can lag the clock
     code = run_codex(resume_args(paths, args))
     try:
         sync_live(paths)
@@ -764,7 +1123,8 @@ def switch_and_launch(paths: Paths, name: str, args: list[str]) -> int:
             "Hint: local sessions are shared between accounts, but continuing one "
             "server-side under a different account is not guaranteed."
         )
-    return code
+    reading, thread = find_codex_reading(paths, started) or (None, "")
+    return finish_session(paths, CODEX, code, reading, ["resume", thread])
 
 
 def add_account(paths: Paths) -> None:
@@ -1078,16 +1438,43 @@ def switch_agy_account(paths: Paths, name: str) -> None:
         raise
 
 
-def switch_and_launch_agy(paths: Paths, name: str, args: list[str]) -> int:
+def switch_and_launch_agy(paths: Paths, name: str, args: list[str]) -> Session:
     switch_agy_account(paths, name)
     code = run_agy(args)
+    # Before the sync: `agy usage` can refresh the login. Without a login there is nothing to ask.
+    reading = read_agy_usage() if agy_email_or_none(cred_read(AGY_LIVE)) else None
     try:
         spare = sync_agy_live(paths)
         if spare and offer_to_register_agy(paths):
             cred_delete(spare)
     except (SwitchError, OSError) as error:
         print(f"Warning: could not save the login after Antigravity exited: {error}")
-    return code
+    return finish_session(paths, AGY, code, reading, ["-c"])
+
+
+def live_codex_name(paths: Paths, accounts: list[dict[str, str]]) -> str | None:
+    identity = identity_or_none(read_optional(paths.live_auth))
+    owner = find_account(accounts, identity) if identity else None
+    return owner["name"] if owner else None
+
+
+def live_agy_name(paths: Paths, accounts: list[dict[str, str]]) -> str | None:
+    email = agy_email_or_none(cred_read(AGY_LIVE)) if accounts else None
+    owner = find_agy_account(accounts, email) if email else None
+    return owner["name"] if owner else None
+
+
+CODEX = Agent(
+    "codex", "Codex", [[], *RESUME_FORMS], load_accounts, live_codex_name, switch_and_launch
+)
+AGY = Agent(
+    "agy",
+    "Antigravity",
+    [[], ["-c"], ["--continue"]],
+    load_agy_accounts,
+    live_agy_name,
+    switch_and_launch_agy,
+)
 
 
 def add_agy_account(paths: Paths) -> None:
@@ -1160,11 +1547,12 @@ def account_menu(
     load: Callable[[], list[dict[str, str]]],
     launch: Callable[[str], int],
     add: Callable[[], None],
+    label: Callable[[str], str] = str,
 ) -> int | None:
     """Return the agent's exit code, or None when the user picks Back."""
     while True:
         names = [account["name"] for account in load()]
-        choice = choose(title, names + ["Add account", "Back"])
+        choice = choose(title, [label(name) for name in names] + ["Add account", "Back"])
         if choice is None:
             continue
         if choice < len(names):
@@ -1175,29 +1563,64 @@ def account_menu(
             return None
 
 
+def run_session(paths: Paths, agent: Agent, name: str, args: list[str]) -> int:
+    """Run the agent. At its limit, say how to continue, or do so if auto is on."""
+    # Flags, a prompt or exec would be lost or repeated by a resume, so only a plain start moves on.
+    auto = auto_enabled(paths) and args in agent.plain_forms
+    tried: set[str | None] = set()
+    while True:
+        session = agent.launch(paths, name, args)
+        tried |= {name, session.owner}
+        reading = session.reading
+        if not (reading and reading["reached"]):
+            return session.code
+        who = session.owner or name
+        hit = f"{who} hit {limit_text(reading, time.time())}"
+        if not auto:
+            print(f"{hit}. Continue elsewhere: asw {agent.key} {' '.join(session.resume)}")
+            return session.code
+        other, _ = pick_by_headroom(paths, agent, skip=tried)
+        if other is None:
+            print(f"{hit}. No other account has headroom.")
+            return session.code
+        print(f"{who} hit its limit. Switching to {other} and resuming.")
+        name, args = other, session.resume
+
+
+def agent_menu(
+    paths: Paths, agent: Agent, args: list[str], add: Callable[[], None]
+) -> int | None:
+    """Run the agent on the account auto picks or the user does; None means Back."""
+
+    def launch(name: str) -> int:
+        return run_session(paths, agent, name, args)
+
+    def label(name: str) -> str:
+        return f"{name}  {quota_text(load_usage(paths, agent.key).get(name), time.time())}"
+
+    if auto_enabled(paths):
+        name, note = pick_by_headroom(paths, agent)
+        if name:
+            print(f"Auto account: {name} ({note})")
+            return launch(name)
+        if note:
+            print(note)
+    return account_menu(agent.title.upper(), lambda: agent.load(paths), launch, add, label)
+
+
 def codex_menu(paths: Paths, args: list[str]) -> int | None:
     with single_instance(paths, "codex"):
         remove_stale_temp_files(paths)
         recover_pending(paths)
         offer_to_register_live(paths)
-        return account_menu(
-            "CODEX",
-            lambda: load_accounts(paths),
-            lambda name: switch_and_launch(paths, name, args),
-            lambda: add_account(paths),
-        )
+        return agent_menu(paths, CODEX, args, lambda: add_account(paths))
 
 
 def agy_menu(paths: Paths, args: list[str]) -> int | None:
     with single_instance(paths, "agy"):
         recover_agy_pending()
         offer_to_register_agy(paths)
-        return account_menu(
-            "ANTIGRAVITY",
-            lambda: load_agy_accounts(paths),
-            lambda name: switch_and_launch_agy(paths, name, args),
-            lambda: add_agy_account(paths),
-        )
+        return agent_menu(paths, AGY, args, lambda: add_agy_account(paths))
 
 
 def remove_codex_account(paths: Paths, account: dict[str, str]) -> bool:
@@ -1207,6 +1630,7 @@ def remove_codex_account(paths: Paths, account: dict[str, str]) -> bool:
             return False
         paths.snapshot(account["name"]).unlink(missing_ok=True)
         save_accounts(paths, [a for a in accounts if a != account])
+        forget_usage(paths, "codex", account["name"])
     return True
 
 
@@ -1217,6 +1641,7 @@ def remove_agy_account(paths: Paths, account: dict[str, str]) -> bool:
             return False
         cred_delete(AGY_PREFIX + account["name"])
         save_registry(paths.agy_registry, [a for a in accounts if a != account])
+        forget_usage(paths, "agy", account["name"])
     return True
 
 
@@ -1252,9 +1677,38 @@ def manage_accounts(paths: Paths) -> None:
             print("Nothing removed: the account list changed.")
 
 
+def list_accounts(paths: Paths) -> None:
+    now = time.time()
+    for agent in (CODEX, AGY):
+        accounts = agent.load(paths)
+        usage = load_usage(paths, agent.key)
+        live = agent.live_name(paths, accounts)
+        print(f"\n{agent.title.upper()}")
+        if not accounts:
+            print("  no accounts yet")
+        width = max((len(account["name"]) for account in accounts), default=0)
+        for account in accounts:
+            name = account["name"]
+            entry = usage.get(name)
+            reading = entry["reading"] if entry else None
+            used = entry["last_used"].replace("T", " ")[:16] if entry else ""
+            columns = [
+                f"{'*' if name == live else ' '} {name:<{width}}",
+                reading["plan"] if reading else None,
+                quota_text(entry, now),
+                f"last used {used}" if used else None,
+            ]
+            print("  ".join(column for column in columns if column))
+    print("\nReadings are from the end of each account's last session.")
+    print(f"Auto account: {'on' if auto_enabled(paths) else 'off'} (asw auto on|off)")
+
+
 def main_menu(paths: Paths) -> int:
     while True:
-        choice = choose("CODING AGENT SWITCHER", ["Codex", "Antigravity", "Manage accounts", "Exit"])
+        auto = auto_enabled(paths)
+        toggle = f"Auto account: {'on' if auto else 'off'}"
+        options = ["Codex", "Antigravity", "Manage accounts", toggle, "Exit"]
+        choice = choose("CODING AGENT SWITCHER", options)
         if choice in (0, 1):
             code = (codex_menu if choice == 0 else agy_menu)(paths, [])
             if code is not None:
@@ -1262,6 +1716,8 @@ def main_menu(paths: Paths) -> int:
         elif choice == 2:
             manage_accounts(paths)
         elif choice == 3:
+            set_auto(paths, not auto)
+        elif choice == 4:
             return 0
 
 
@@ -1279,20 +1735,35 @@ def refusal_reason(agent: str | None, args: list[str]) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    agent, args = (argv[0], argv[1:]) if argv else (None, [])
-    if agent not in (None, "codex", "agy"):
+    command, args = (argv[0], argv[1:]) if argv else (None, [])
+    if command in ("-h", "--help"):
+        print(HELP)
+        return 0
+    known = (
+        command in (None, "codex", "agy")
+        or (command == "list" and not args)
+        or (command == "auto" and args in (["on"], ["off"]))
+    )
+    if not known:
         print(USAGE, file=sys.stderr)
         return 2
-    reason = refusal_reason(agent, args)
+    reason = refusal_reason(command, args)
     if reason:
         print(f"Error: {reason}", file=sys.stderr)
         return 2
     try:
         paths = default_paths()
         prepare_data_dir(paths)
-        if agent is None:
+        if command is None:
             return main_menu(paths)
-        code = (codex_menu if agent == "codex" else agy_menu)(paths, args)
+        if command == "list":
+            list_accounts(paths)
+            return 0
+        if command == "auto":
+            set_auto(paths, args == ["on"])
+            print(f"Auto account: {args[0]}")
+            return 0
+        code = (codex_menu if command == "codex" else agy_menu)(paths, args)
         return 0 if code is None else code
     except (SwitchError, OSError) as error:
         print(f"Error: {error}", file=sys.stderr)

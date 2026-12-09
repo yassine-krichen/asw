@@ -1,5 +1,6 @@
 """Everything runs in temp folders with dummy tokens. The real Codex is never started."""
 
+import ast
 import base64
 import contextlib
 import io
@@ -10,9 +11,11 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import uuid
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -484,7 +487,7 @@ class LaunchTests(Base):
         previous = os.getcwd()
         os.chdir(work)
         try:
-            code = switcher.switch_and_launch(self.paths, "a", [str(fake), *args])
+            code = switcher.switch_and_launch(self.paths, "a", [str(fake), *args]).code
         finally:
             os.chdir(previous)
 
@@ -502,7 +505,7 @@ class LaunchTests(Base):
             return 1
 
         with mock.patch.object(switcher, "run_codex", side_effect=run):
-            code = switcher.switch_and_launch(self.paths, "a", ["resume"])
+            code = switcher.switch_and_launch(self.paths, "a", ["resume"]).code
 
         self.assertEqual(code, 1)
         self.assertEqual(self.snapshot("a"), rotated)
@@ -547,7 +550,7 @@ class CliTests(Base):
         alice = self.register("a", "alice")
         self.set_live(alice)
         # Manage accounts, pick it, confirm, Back, Exit
-        self.answers("3", "1", "y", "1", "4")
+        self.answers("3", "1", "y", "1", "5")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -768,7 +771,7 @@ class LockTests(Base):
 
         def answer(prompt):
             self.assert_free("codex", "agy")
-            return "4"
+            return "5"
 
         self.patch(mock.patch("builtins.input", side_effect=answer))
 
@@ -877,7 +880,7 @@ class StaleTempTests(Base):
             ]
         for path in stale + kept:
             path.write_bytes(b"DUMMY")
-        self.answers("4", "2", "2")  # Exit the main menu, Back from agy, Back from Codex
+        self.answers("5", "2", "2")  # Exit the main menu, Back from agy, Back from Codex
 
         self.assertEqual(switcher.main([]), 0)
         self.assertEqual(switcher.main(["agy"]), 0)
@@ -1038,6 +1041,8 @@ class AgyBase(Base):
         super().setUp()
         # A blocked check polls with sleeps; no test may really wait.
         self.sleep = self.patch(mock.patch.object(switcher.time, "sleep"))
+        # No test starts `agy usage`.
+        self.agy_usage = self.patch(mock.patch.object(switcher, "read_agy_usage", return_value=None))
 
     def register_agy(self, name: str, user: str) -> switcher.Credential:
         credential = make_agy(user)
@@ -1149,7 +1154,6 @@ class AgySwitchTests(AgyBase):
         message = str(caught.exception)
         self.assertIn("agy.exe (PID 9)", message)
         self.assertIn("Task Manager", message)
-        self.assertIn("agy remote-control", message)
         self.assertNotIn("DUMMY", message)
         self.assertEqual(self.live_agy(), self.alice)
 
@@ -1180,7 +1184,7 @@ class AgySwitchTests(AgyBase):
 
         self.patch(mock.patch.object(switcher, "run_agy", side_effect=run))
 
-        self.assertEqual(switcher.switch_and_launch_agy(self.paths, "b", ["-p", "hello"]), 4)
+        self.assertEqual(switcher.switch_and_launch_agy(self.paths, "b", ["-p", "hello"]).code, 4)
         self.assertEqual(self.saved("b"), rotated)
 
     def test_a_new_login_found_after_exit_can_be_registered(self):
@@ -1334,7 +1338,7 @@ class AgyCliTests(AgyBase):
         codex = self.register("c", "carol")
         self.set_live_agy(self.register_agy("g", "alice"))
         # Manage accounts, remove the Antigravity entry, Back, Exit
-        self.answers("3", "2", "y", "2", "4")
+        self.answers("3", "2", "y", "2", "5")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -1347,7 +1351,7 @@ class AgyCliTests(AgyBase):
         self.assertEqual(self.snapshot("c"), codex)
 
     def test_main_menu_opens_the_antigravity_menu(self):
-        self.answers("2", "2", "4")  # Antigravity, Back, Exit
+        self.answers("2", "2", "5")  # Antigravity, Back, Exit
         self.assertEqual(switcher.main([]), 0)
         self.assertIn("ANTIGRAVITY", self.output.getvalue())
 
@@ -1427,6 +1431,8 @@ class AclTests(Base):
 
     def test_switcher_files_are_accessible_to_the_current_user_only(self):
         self.register("a", "alice")
+        switcher.set_auto(self.paths, True)
+        switcher.record_usage(self.paths, "codex", "a", None)
         self.paths.config.write_text('model = "x"\n')
         switcher.ensure_file_credential_store(self.paths)
         for path in (
@@ -1435,6 +1441,8 @@ class AclTests(Base):
             self.paths.snapshot("a"),
             self.paths.registry,
             self.paths.data / "config.toml.bak",
+            self.paths.usage("codex"),
+            self.paths.settings,
         ):
             with self.subTest(path=path.name):
                 self.assertEqual(self.acl_trustees(path), [switcher.current_sid()])
@@ -1455,6 +1463,721 @@ class AclTests(Base):
             with self.assertRaises(switcher.SwitchError):
                 self.register("a", "alice")
         self.assertEqual(list(self.paths.auth_dir.iterdir()), [])
+
+
+def make_reading(used, minutes=10080, resets=None, plan="free", reached=False):
+    """A stored reading with one window; resets defaults to a day from now."""
+    resets = time.time() + 86400 if resets is None else resets
+    window = {"label": switcher.window_label(minutes), "used": used, "resets_at": resets}
+    return switcher.make_reading(plan, [window], reached)
+
+
+class QuotaBase(Base):
+    def write_rollout(self, thread, used, minutes=10080, reached_type=None, plan="free"):
+        folder = self.paths.codex_home / "sessions" / "2026" / "12" / "09"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"rollout-2026-12-09T10-00-00-{thread}.jsonl"
+        limits = {
+            "primary": {
+                "used_percent": used,
+                "window_minutes": minutes,
+                "resets_at": int(time.time()) + 86400,
+            },
+            "secondary": None,
+            "plan_type": plan,
+            "rate_limit_reached_type": reached_type,
+        }
+        event = {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits}}
+        lines = [json.dumps({"type": "session_meta"}), json.dumps(event), "{not json"]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def fresh(self) -> None:
+        """Between subtests: forget saved quota and printed output."""
+        for agent in ("codex", "agy"):
+            self.paths.usage(agent).unlink(missing_ok=True)
+        self.output.truncate(0)
+        self.output.seek(0)
+
+    def usage(self, agent: str = "codex") -> dict:
+        return switcher.load_usage(self.paths, agent)
+
+    def preset(self, name: str, reading, agent: str = "codex") -> None:
+        switcher.record_usage(self.paths, agent, name, reading)
+
+    def fake_codex(self, used_by_name: dict[str, float]) -> list:
+        """Runs Codex as whoever is live, leaving a session file with that account's usage."""
+        calls = []
+
+        def run(args):
+            name = switcher.live_codex_name(self.paths, switcher.load_accounts(self.paths))
+            calls.append((name, args))
+            self.write_rollout(THREAD_IDS[len(calls)], used_by_name[name])
+            return 0
+
+        self.patch(mock.patch.object(switcher, "run_codex", side_effect=run))
+        return calls
+
+    def two_accounts(self) -> None:
+        self.register("a", "alice")
+        self.register("b", "bob")
+        self.set_live(make_auth("alice"))
+
+
+class QuotaReadingTests(QuotaBase):
+    def test_windows_are_named_by_their_length(self):
+        cases = {10080: "7d", 43200: "30d", 300: "5h", 1440: "1d", 45: "?", 0: "?", None: "?"}
+        for minutes, label in cases.items():
+            self.assertEqual(switcher.window_label(minutes), label, minutes)
+
+    def test_newest_session_since_the_start_gives_the_reading_and_thread(self):
+        older = self.write_rollout(THREAD_IDS[1], 90)
+        newer = self.write_rollout(THREAD_IDS[2], 120, minutes=43200, plan="plus")
+        now = time.time()
+        os.utime(older, (now - 50, now - 50))
+        os.utime(newer, (now - 10, now - 10))
+
+        reading, thread = switcher.find_codex_reading(self.paths, now - 20)
+
+        self.assertEqual(thread, THREAD_IDS[2])
+        self.assertEqual(reading["plan"], "plus")
+        self.assertEqual(reading["windows"][0]["label"], "30d")
+        self.assertEqual(reading["windows"][0]["used"], 120)  # over 100 is kept
+        self.assertTrue(reading["reached"])
+        self.assertIsNone(switcher.find_codex_reading(self.paths, now))
+
+    def test_a_large_session_file_is_read_from_its_end(self):
+        path = self.write_rollout(THREAD_IDS[1], 77)
+        event = path.read_text().splitlines()[1]
+        filler = json.dumps({"type": "response_item", "text": "x" * 1000}) + "\n"
+        # The reading is the last real line, with 5 MB of other events in front and a cut line.
+        path.write_text(filler * 5000 + event + "\n" + "{not json\n", encoding="utf-8")
+        self.assertGreater(path.stat().st_size, 2 * switcher.SESSION_TAIL_BYTES // 2)
+
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read it all")):
+            reading, thread = switcher.find_codex_reading(self.paths, 0)
+
+        self.assertEqual((reading["windows"][0]["used"], thread), (77, THREAD_IDS[1]))
+
+    def test_a_reading_older_than_the_tail_is_found_by_a_full_read(self):
+        path = self.write_rollout(THREAD_IDS[1], 66)
+        event = path.read_text().splitlines()[1]
+        filler = json.dumps({"type": "response_item", "text": "x" * 1000}) + "\n"
+        path.write_text(event + "\n" + filler * 5000, encoding="utf-8")
+
+        reading, _ = switcher.find_codex_reading(self.paths, 0)
+
+        self.assertEqual(reading["windows"][0]["used"], 66)
+
+    def test_a_reached_type_marks_the_limit_even_below_100(self):
+        self.write_rollout(THREAD_IDS[1], 40, reached_type="primary")
+        self.assertTrue(switcher.find_codex_reading(self.paths, 0)[0]["reached"])
+
+    def test_a_full_window_that_has_reset_is_not_reached(self):
+        window = {"label": "7d", "used": 100, "resets_at": time.time() - 5}
+        self.assertFalse(switcher.make_reading(None, [window], False)["reached"])
+        window["resets_at"] = time.time() + 5
+        self.assertTrue(switcher.make_reading(None, [window], False)["reached"])
+
+    def test_lines_without_limits_are_skipped(self):
+        path = self.write_rollout(THREAD_IDS[1], 30)
+        empty = {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": None}}
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(empty) + "\n")
+        self.assertEqual(switcher.find_codex_reading(self.paths, 0)[0]["windows"][0]["used"], 30)
+
+    def test_bad_readings_are_dropped(self):
+        for raw in (None, {}, {"at": "x", "reached": False, "windows": []},
+                    {"at": "x", "reached": False, "windows": [{"label": "7d", "used": "lots"}]},
+                    {"at": "x", "reached": False, "windows": [{"label": "7d", "used": -1}]},
+                    {"at": "x", "reached": False, "windows": [{"label": "7d", "used": float("nan")}]}):
+            self.assertIsNone(switcher.clean_reading(raw), raw)
+
+    def test_agy_usage_becomes_one_window_per_kind(self):
+        output = {
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [
+                {"id": "w1", "window": "weekly", "remaining_fraction": 0.986,
+                 "reset_time": "2026-12-14T22:51:57Z"},
+                {"id": "w2", "window": "weekly", "remaining_fraction": 0.5,
+                 "reset_time": "2026-12-15T00:00:00Z"},
+                {"id": "d", "window": "daily", "remaining_fraction": 1},
+            ]}]}},
+        }
+        reading = switcher.agy_reading_in(output)
+        weekly, daily = reading["windows"]
+        self.assertEqual((weekly["label"], round(weekly["used"])), ("7d", 50))
+        self.assertEqual(
+            weekly["resets_at"], datetime.fromisoformat("2026-12-15T00:00:00+00:00").timestamp()
+        )
+        self.assertEqual((daily["label"], daily["used"], daily["resets_at"]), ("daily", 0, None))
+        self.assertFalse(reading["reached"])
+
+    def test_agy_usage_with_a_bad_fraction_gives_no_reading(self):
+        for fraction in (1.5, -0.1, "0.5", None, True):
+            bucket = {"window": "weekly", "remaining_fraction": fraction}
+            output = {"command": {"data": {"groups": [{"buckets": [bucket]}]}}}
+            self.assertIsNone(switcher.agy_reading_in(output), fraction)
+        self.assertIsNone(switcher.agy_reading_in({"command": {}}))
+
+    def test_agy_usage_is_read_through_a_file_and_failures_are_soft(self):
+        good = {"command": {"data": {"groups": [{"buckets": [
+            {"window": "weekly", "remaining_fraction": 0.9, "reset_time": None}]}]}}}
+
+        def fake_run(returncode, text):
+            def run(command, **kwargs):
+                self.assertEqual(command[-2:], ["usage", "--json"])
+                self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+                kwargs["stdout"].write(text.encode())
+                return subprocess.CompletedProcess(command, returncode)
+
+            return run
+
+        with mock.patch.object(subprocess, "run", fake_run(0, json.dumps(good))):
+            self.assertEqual(switcher.read_agy_usage()["windows"][0]["label"], "7d")
+        for label, patcher in (
+            ("exit code", fake_run(1, json.dumps(good))),
+            ("bad json", fake_run(0, "oops")),
+            ("timeout", mock.Mock(side_effect=subprocess.TimeoutExpired("agy", 60))),
+            ("missing", mock.Mock(side_effect=FileNotFoundError())),
+        ):
+            with self.subTest(label), mock.patch.object(subprocess, "run", patcher):
+                self.assertIsNone(switcher.read_agy_usage())
+
+
+class UsageStoreTests(QuotaBase):
+    def test_damaged_quota_files_count_as_empty(self):
+        for content in (b"{oops", b"[]", b'{"version": 2, "accounts": {}}',
+                        b'{"version": 1, "accounts": []}', b'{"version": 1}'):
+            with self.subTest(content=content):
+                self.paths.usage("codex").write_bytes(content)
+                self.assertEqual(self.usage(), {})
+
+    def test_a_bad_reading_inside_a_good_file_is_only_that_reading(self):
+        doc = {"version": 1, "accounts": {"a": {"last_used": "x", "reading": {"junk": 1}}, "b": 5}}
+        self.paths.usage("codex").write_text(json.dumps(doc))
+        self.assertEqual(self.usage(), {})  # b is not an entry: the whole file is distrusted
+
+        doc["accounts"].pop("b")
+        self.paths.usage("codex").write_text(json.dumps(doc))
+        self.assertEqual(self.usage(), {"a": {"last_used": "x", "reading": None}})
+
+    def test_a_session_without_a_reading_keeps_the_old_one(self):
+        reading = make_reading(20)
+        self.preset("a", reading)
+        switcher.record_usage(self.paths, "codex", "a", None)
+        entry = self.usage()["a"]
+        self.assertEqual(entry["reading"], reading)
+        self.assertTrue(entry["last_used"])
+
+    def test_the_file_holds_no_tokens(self):
+        self.preset("a", make_reading(20))
+        self.assertNotIn("DUMMY", self.paths.usage("codex").read_text())
+
+    def test_removing_an_account_forgets_its_quota(self):
+        self.register("a", "alice")
+        self.register("b", "bob")
+        self.preset("a", make_reading(20))
+        self.preset("b", make_reading(30))
+
+        switcher.remove_codex_account(self.paths, switcher.load_accounts(self.paths)[0])
+
+        self.assertEqual(list(self.usage()), ["b"])
+
+    def test_removing_an_agy_account_forgets_its_quota(self):
+        switcher.register_agy_account(self.paths, "g", make_agy("alice"))
+        self.preset("g", make_reading(20), agent="agy")
+
+        switcher.remove_agy_account(self.paths, switcher.load_agy_accounts(self.paths)[0])
+
+        self.assertEqual(self.usage("agy"), {})
+
+
+class HeadroomTests(unittest.TestCase):
+    def test_no_reading_counts_as_all_headroom(self):
+        self.assertEqual(switcher.headroom(None, time.time()), 100)
+        self.assertEqual(switcher.headroom({"last_used": "", "reading": None}, time.time()), 100)
+
+    def test_headroom_is_what_the_fullest_window_leaves(self):
+        now = time.time()
+        reading = switcher.make_reading(
+            None,
+            [
+                {"label": "5h", "used": 70, "resets_at": now + 60},
+                {"label": "7d", "used": 20, "resets_at": now + 600},
+            ],
+            False,
+        )
+        self.assertEqual(switcher.headroom({"reading": reading}, now), 30)
+        self.assertEqual(switcher.headroom({"reading": reading}, now + 120), 80)  # 5h reset
+
+    def test_a_reached_limit_leaves_none_until_it_resets(self):
+        reading = make_reading(40, reached=True)
+        now = time.time()
+        self.assertEqual(switcher.headroom({"reading": reading}, now), 0)
+        self.assertEqual(switcher.headroom({"reading": reading}, now + 2 * 86400), 100)
+
+    def test_best_account_prefers_headroom_then_live_then_name(self):
+        now = time.time()
+        usage = {n: {"reading": make_reading(u)} for n, u in (("a", 50), ("b", 10), ("c", 10))}
+        self.assertEqual(switcher.best_account(["a", "b", "c"], usage, None, now), "b")
+        self.assertEqual(switcher.best_account(["a", "b", "c"], usage, "c", now), "c")
+        self.assertEqual(switcher.best_account(["a", "d"], usage, "a", now), "d")  # no reading
+        self.assertIsNone(switcher.best_account([], usage, None, now))
+
+    def test_nothing_is_picked_when_every_account_is_at_its_limit(self):
+        usage = {n: {"reading": make_reading(100)} for n in ("a", "b")}
+        self.assertIsNone(switcher.best_account(["a", "b"], usage, "a", time.time()))
+
+
+class SessionRecordingTests(QuotaBase):
+    def test_a_reading_is_credited_to_whoever_is_live_at_exit(self):
+        self.two_accounts()
+
+        def run(args):
+            self.set_live(make_auth("bob"))  # the login changed while the agent ran
+            self.write_rollout(THREAD_IDS[1], 55)
+            return 0
+
+        self.patch(mock.patch.object(switcher, "run_codex", side_effect=run))
+
+        session = switcher.switch_and_launch(self.paths, "a", [])
+
+        self.assertEqual((session.owner, session.resume), ("b", ["resume", THREAD_IDS[1]]))
+        self.assertEqual(list(self.usage()), ["b"])
+        self.assertEqual(self.usage()["b"]["reading"]["windows"][0]["used"], 55)
+
+    def test_an_unregistered_live_login_stores_nothing(self):
+        self.two_accounts()
+
+        def run(args):
+            self.set_live(make_auth("mallory"))
+            self.write_rollout(THREAD_IDS[1], 55)
+            return 0
+
+        self.patch(mock.patch.object(switcher, "run_codex", side_effect=run))
+
+        session = switcher.switch_and_launch(self.paths, "a", [])
+
+        self.assertIsNone(session.owner)
+        self.assertEqual(self.usage(), {})
+        self.assertFalse(self.paths.usage("codex").exists())
+
+    def test_a_session_with_no_session_file_still_marks_the_account_used(self):
+        self.two_accounts()
+        self.patch(mock.patch.object(switcher, "run_codex", return_value=3))
+
+        session = switcher.switch_and_launch(self.paths, "a", [])
+
+        self.assertEqual((session.code, session.reading, session.resume), (3, None, []))
+        self.assertTrue(self.usage()["a"]["last_used"])
+        self.assertIsNone(self.usage()["a"]["reading"])
+
+    def test_a_failing_quota_file_never_fails_the_session(self):
+        self.two_accounts()
+        self.patch(mock.patch.object(switcher, "run_codex", return_value=0))
+        self.patch(mock.patch.object(switcher, "save_usage", side_effect=OSError("disk")))
+
+        session = switcher.switch_and_launch(self.paths, "a", [])
+
+        self.assertEqual(session.code, 0)
+        self.assertIn("could not record usage", self.output.getvalue())
+
+
+class AutoAccountTests(QuotaBase):
+    def test_auto_is_off_by_default_and_toggled_by_the_command(self):
+        self.assertFalse(switcher.auto_enabled(self.paths))
+        self.assertEqual(switcher.main(["auto", "on"]), 0)
+        self.assertTrue(switcher.auto_enabled(self.paths))
+        self.assertEqual(switcher.main(["auto", "off"]), 0)
+        self.assertFalse(switcher.auto_enabled(self.paths))
+
+    def test_a_damaged_settings_file_means_off(self):
+        for content in (b"{oops", b"[]", b'{"auto": "yes"}', b'{"auto": 1}'):
+            self.paths.settings.write_bytes(content)
+            self.assertFalse(switcher.auto_enabled(self.paths), content)
+
+    def test_the_main_menu_toggles_it(self):
+        self.answers("4", "4", "5")  # on, off, Exit
+        self.assertEqual(switcher.main([]), 0)
+        text = self.output.getvalue()
+        self.assertLess(text.index("Auto account: off"), text.index("Auto account: on"))
+        self.assertFalse(switcher.auto_enabled(self.paths))
+
+    def test_auto_picks_the_account_with_the_most_headroom_without_a_menu(self):
+        self.two_accounts()
+        self.preset("a", make_reading(10))
+        self.preset("b", make_reading(3))
+        switcher.set_auto(self.paths, True)
+        calls = self.fake_codex({"a": 5, "b": 5})
+        ask = self.answers()
+
+        self.assertEqual(switcher.main(["codex", "--x"]), 0)
+
+        ask.assert_not_called()
+        self.assertEqual(calls, [("b", ["--x"])])
+        self.assertIn("Auto account: b (7d 3%)", self.output.getvalue())
+
+    def test_an_account_without_a_reading_counts_as_free(self):
+        self.two_accounts()
+        self.preset("a", make_reading(10))
+        switcher.set_auto(self.paths, True)
+        calls = self.fake_codex({"a": 5, "b": 5})
+        self.answers()
+        switcher.main(["codex"])
+        self.assertEqual(calls[0][0], "b")
+        self.assertIn("no reading yet", self.output.getvalue())
+
+    def test_when_every_account_is_at_its_limit_the_menu_opens_with_the_first_reset(self):
+        self.two_accounts()
+        soon, later = time.time() + 3600, time.time() + 7200
+        self.preset("a", make_reading(100, resets=later))
+        self.preset("b", make_reading(100, resets=soon))
+        switcher.set_auto(self.paths, True)
+        run = self.patch(mock.patch.object(switcher, "run_codex"))
+        self.answers("4")  # Back
+
+        self.assertEqual(switcher.main(["codex"]), 0)
+
+        run.assert_not_called()
+        self.assertIn(
+            f"All Codex accounts are at their limit; first reset: b at {switcher.format_time(soon)}",
+            self.output.getvalue(),
+        )
+
+    def test_the_picker_shows_each_accounts_quota_when_auto_is_off(self):
+        self.two_accounts()
+        self.preset("a", make_reading(10))
+        run = self.patch(mock.patch.object(switcher, "run_codex", return_value=0))
+        self.answers("2")
+
+        switcher.main(["codex"])
+
+        text = self.output.getvalue()
+        self.assertRegex(text, r"1\. a  7d 10% \(resets ")
+        self.assertIn("2. b  no reading yet", text)
+        run.assert_called_once()
+
+
+class LimitHandlingTests(QuotaBase):
+    def test_without_auto_a_limit_prints_how_to_continue_and_stays_put(self):
+        self.two_accounts()
+        calls = self.fake_codex({"a": 100, "b": 1})
+        self.answers("1")
+
+        self.assertEqual(switcher.main(["codex"]), 0)
+
+        self.assertEqual(calls, [("a", [])])
+        self.assertRegex(
+            self.output.getvalue(),
+            rf"a hit its 7d limit \(resets .*\)\. Continue elsewhere: asw codex resume {THREAD_IDS[1]}",
+        )
+
+    def test_with_auto_it_switches_and_resumes_the_same_thread(self):
+        self.two_accounts()
+        self.preset("a", make_reading(10))
+        self.preset("b", make_reading(50))
+        switcher.set_auto(self.paths, True)
+        calls = self.fake_codex({"a": 100, "b": 20})
+        self.answers()
+
+        self.assertEqual(switcher.main(["codex"]), 0)
+
+        self.assertEqual(calls, [("a", []), ("b", ["resume", THREAD_IDS[1]])])
+        self.assertIn("a hit its limit. Switching to b and resuming.", self.output.getvalue())
+        self.assertEqual(switcher.live_codex_name(self.paths, switcher.load_accounts(self.paths)), "b")
+        self.assertEqual(self.usage()["a"]["reading"]["reached"], True)
+        self.assertEqual(self.usage()["b"]["reading"]["windows"][0]["used"], 20)
+
+    def test_each_account_is_tried_once_and_then_it_stops(self):
+        self.two_accounts()
+        self.register("c", "carol")
+        switcher.set_auto(self.paths, True)
+        calls = self.fake_codex({"a": 100, "b": 100, "c": 100})
+        self.answers()
+
+        self.assertEqual(switcher.main(["codex"]), 0)
+
+        self.assertEqual([name for name, _ in calls], ["a", "b", "c"])
+        self.assertIn("No other account has headroom.", self.output.getvalue())
+
+    def test_only_a_plain_start_is_continued_automatically(self):
+        self.two_accounts()
+        switcher.set_auto(self.paths, True)
+        calls = self.fake_codex({"a": 100, "b": 1})
+        self.answers()
+        for args in (
+            ["exec", "fix it"],
+            ["e", "fix it"],
+            ["-m", "x", "exec", "fix it"],
+            ["--model=x"],
+            ["fix the build"],
+            ["resume", THREAD_IDS[9]],
+            ["resume", "--last", "--x"],
+        ):
+            with self.subTest(args=args):
+                calls.clear()
+                self.fresh()
+                self.set_live(make_auth("alice"))
+
+                switcher.main(["codex", *args])
+
+                self.assertEqual(calls, [("a", args)])
+                text = self.output.getvalue()
+                self.assertIn(f"Continue elsewhere: asw codex resume {THREAD_IDS[1]}", text)
+                self.assertNotIn("Switching", text)
+
+    def test_plain_resume_forms_are_continued_automatically(self):
+        self.two_accounts()
+        switcher.set_auto(self.paths, True)
+        for args in ([], ["resume"], ["resume", "--last"], ["resume", "--all"]):
+            with self.subTest(args=args):
+                calls = self.fake_codex({"a": 100, "b": 1})
+                self.set_live(make_auth("alice"))
+                self.answers()
+                self.fresh()
+
+                switcher.main(["codex", *args])
+
+                self.assertEqual([name for name, _ in calls], ["a", "b"])
+                self.assertEqual(calls[1][1][0], "resume")
+                self.assertIn("Switching to b and resuming.", self.output.getvalue())
+
+    def test_a_session_below_its_limit_prints_no_limit_message(self):
+        self.two_accounts()
+        self.fake_codex({"a": 40, "b": 1})
+        self.answers("1")
+        switcher.main(["codex"])
+        self.assertNotIn("hit", self.output.getvalue())
+
+
+class AgyQuotaTests(QuotaBase, AgyBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.alice = self.register_agy("a", "alice")
+        self.bob = self.register_agy("b", "bob")
+        self.set_live_agy(self.alice)
+
+    def test_usage_is_read_before_the_login_is_saved_back(self):
+        rotated = make_agy("alice", "2")
+
+        def usage():
+            self.set_live_agy(rotated)  # `agy usage` refreshes the login it finds
+            return make_reading(12)
+
+        self.agy_usage.side_effect = usage
+        self.patch(mock.patch.object(switcher, "run_agy", return_value=0))
+
+        session = switcher.switch_and_launch_agy(self.paths, "a", [])
+
+        self.assertEqual(self.saved("a"), rotated)
+        self.assertEqual((session.owner, session.resume), ("a", ["-c"]))
+        self.assertEqual(self.usage("agy")["a"]["reading"]["windows"][0]["used"], 12)
+
+    def test_the_reading_goes_to_the_live_owner(self):
+        def run(args):
+            self.set_live_agy(self.bob)
+            return 0
+
+        self.patch(mock.patch.object(switcher, "run_agy", side_effect=run))
+        self.agy_usage.return_value = make_reading(12)
+
+        self.assertEqual(switcher.switch_and_launch_agy(self.paths, "a", []).owner, "b")
+        self.assertEqual(list(self.usage("agy")), ["b"])
+
+    def test_with_auto_a_limit_continues_the_last_conversation_elsewhere(self):
+        self.preset("a", make_reading(10), agent="agy")
+        self.preset("b", make_reading(50), agent="agy")
+        switcher.set_auto(self.paths, True)
+        calls = []
+
+        def run(args):
+            calls.append(args)
+            return 0
+
+        self.patch(mock.patch.object(switcher, "run_agy", side_effect=run))
+        self.agy_usage.side_effect = [make_reading(100), make_reading(30)]
+        self.answers()
+
+        self.assertEqual(switcher.main(["agy"]), 0)
+
+        self.assertEqual(calls, [[], ["-c"]])
+        self.assertEqual(self.live_agy(), self.bob)
+        self.assertIn("a hit its limit. Switching to b and resuming.", self.output.getvalue())
+
+    def test_agy_with_a_prompt_or_flags_only_prints_the_hint(self):
+        switcher.set_auto(self.paths, True)
+        calls = []
+        self.patch(
+            mock.patch.object(switcher, "run_agy", side_effect=lambda args: calls.append(args) or 0)
+        )
+        self.agy_usage.return_value = make_reading(100)
+        for args in (["-p", "hello"], ["--prompt", "hello"], ["-c", "--x"], ["fix it"]):
+            with self.subTest(args=args):
+                calls.clear()
+                self.set_live_agy(self.alice)
+                self.fresh()
+                self.answers()
+
+                switcher.main(["agy", *args])
+
+                self.assertEqual(calls, [args])
+                self.assertIn("Continue elsewhere: asw agy -c", self.output.getvalue())
+                self.assertNotIn("Switching", self.output.getvalue())
+
+    def test_agy_continue_forms_are_continued_automatically(self):
+        switcher.set_auto(self.paths, True)
+        self.patch(mock.patch.object(switcher, "run_agy", return_value=0))
+        for args in (["-c"], ["--continue"]):
+            with self.subTest(args=args):
+                self.set_live_agy(self.alice)
+                self.agy_usage.side_effect = [make_reading(100), make_reading(30)]
+                self.fresh()
+                self.answers()
+
+                switcher.main(["agy", *args])
+
+                self.assertIn("Switching to b and resuming.", self.output.getvalue())
+
+    def test_usage_is_not_asked_without_a_readable_login(self):
+        self.patch(mock.patch.object(switcher, "run_agy", return_value=0))
+        for label, change in (
+            ("no login", lambda: self.vault.pop(switcher.AGY_LIVE.lower())),
+            ("unreadable", lambda: self.set_live_agy(switcher.Credential(b"DUMMY-junk", "u", 2))),
+        ):
+            with self.subTest(label):
+                self.set_live_agy(self.alice)
+                self.agy_usage.reset_mock()
+                # The login goes missing or breaks while agy runs.
+                self.patch(
+                    mock.patch.object(
+                        switcher, "run_agy", side_effect=lambda args, c=change: c() or 0
+                    )
+                )
+                switcher.switch_and_launch_agy(self.paths, "a", [])
+                self.agy_usage.assert_not_called()
+
+    def test_without_auto_the_hint_names_the_agy_command(self):
+        self.patch(mock.patch.object(switcher, "run_agy", return_value=0))
+        self.agy_usage.return_value = make_reading(100)
+        self.answers("1")
+
+        switcher.main(["agy"])
+
+        self.assertIn("Continue elsewhere: asw agy -c", self.output.getvalue())
+
+
+class ListAndHelpTests(QuotaBase, AgyBase):
+    def test_help_prints_usage_and_touches_nothing(self):
+        prepare = self.patch(mock.patch.object(switcher, "prepare_data_dir"))
+        for flag in ("-h", "--help"):
+            self.assertEqual(switcher.main([flag]), 0)
+        text = self.output.getvalue()
+        self.assertIn("usage: asw [list | auto on|off", text)
+        self.assertRegex(text, r"(?m)^  list ")
+        self.assertRegex(text, r"(?m)^  auto on\|off ")
+        prepare.assert_not_called()
+
+    def test_unknown_or_malformed_commands_exit_2(self):
+        for argv in (["bogus"], ["list", "x"], ["auto"], ["auto", "maybe"], ["auto", "on", "x"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(switcher.main(argv), 2)
+
+    def test_list_shows_both_agents_with_active_plan_quota_and_last_used(self):
+        self.two_accounts()
+        self.preset("a", make_reading(3, minutes=43200, plan="free"))
+        switcher.register_agy_account(self.paths, "g", make_agy("alice"))
+        stale = switcher.make_reading(None, [{"label": "5h", "used": 90, "resets_at": 1}], False)
+        self.preset("g", stale, agent="agy")
+        self.set_live_agy(make_agy("alice"))
+
+        self.assertEqual(switcher.main(["list"]), 0)
+
+        lines = self.output.getvalue().splitlines()
+        self.assertIn("CODEX", lines)
+        self.assertIn("ANTIGRAVITY", lines)
+        row_a = next(line for line in lines if line.startswith("* a"))
+        self.assertRegex(row_a, r"free  30d 3% \(resets \d{4}-\d\d-\d\d \d\d:\d\d\)  last used \d{4}-")
+        self.assertIn("  b  no reading yet", next(line for line in lines if " b " in line) + " ")
+        self.assertRegex(next(line for line in lines if " g" in line and "5h" in line), r"^\* g  5h reset")
+        self.assertIn("Readings are from the end of each account's last session.", lines)
+        self.assertIn("Auto account: off (asw auto on|off)", lines)
+
+    def test_list_with_no_accounts_says_so(self):
+        self.assertEqual(switcher.main(["list"]), 0)
+        self.assertEqual(self.output.getvalue().count("no accounts yet"), 2)
+
+
+class AgyUpdaterTests(Base):
+    def row(self, **overrides) -> dict:
+        exe = Path(os.environ["LOCALAPPDATA"], "agy", "bin", "agy.exe")
+        row = {
+            "Name": "agy.exe",
+            "ProcessId": 4,
+            "ExecutablePath": str(exe),
+            "CommandLine": f'"{exe}" --bg-updater --app_data_dir=antigravity-cli --gemini_dir=.gemini',
+        }
+        return {**row, **overrides}
+
+    def test_only_agys_own_updater_is_exempt(self):
+        local = os.environ["LOCALAPPDATA"]
+        cases = {
+            "other folder": self.row(ExecutablePath=r"C:\x\agy.exe"),
+            "look-alike folder": self.row(ExecutablePath=str(Path(local, "agy-x", "agy.exe"))),
+            "dot-dot escape": self.row(ExecutablePath=str(Path(local, "agy", "..", "x", "agy.exe"))),
+            "flag not first": self.row(CommandLine="agy.exe -c --bg-updater"),
+            "no arguments": self.row(CommandLine="agy.exe"),
+            "no command line": self.row(CommandLine=None),
+            "no path": self.row(ExecutablePath=None),
+            "another program": self.row(Name="Antigravity.exe"),
+        }
+        self.assertTrue(switcher.is_agy_updater(self.row()))
+        for label, row in cases.items():
+            with self.subTest(label):
+                self.assertFalse(switcher.is_agy_updater(row))
+
+    def test_the_updater_does_not_block_a_switch_but_a_real_agy_does(self):
+        self.processes.return_value = [self.row()]
+        self.patch(mock.patch.object(switcher.time, "sleep"))
+        switcher.ensure_antigravity_not_running()
+
+        self.processes.return_value = [self.row(), {"Name": "agy.exe", "ProcessId": 9}]
+        with self.assertRaises(switcher.SwitchError) as caught:
+            switcher.ensure_antigravity_not_running()
+        self.assertIn("PID 9", str(caught.exception))
+        self.assertNotIn("PID 4", str(caught.exception))
+
+
+class NoNetworkTests(unittest.TestCase):
+    def test_the_switcher_imports_no_network_module(self):
+        tree = ast.parse(Path(switcher.__file__).read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        banned = {"urllib", "http", "socket", "ssl", "requests", "httpx", "ftplib", "smtplib"}
+        self.assertEqual(imported & banned, set())
+
+
+class ScriptEntryPoint(unittest.TestCase):
+    """Run the file itself, as the asw shim does; main() alone is not enough."""
+
+    def test_running_the_script_prints_usage(self):
+        script = Path(__file__).with_name("agent_switcher.py")
+        done = subprocess.run(
+            [sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("usage: asw", done.stdout)
+
+    def test_running_the_script_with_a_bad_argument_exits_2(self):
+        script = Path(__file__).with_name("agent_switcher.py")
+        done = subprocess.run(
+            [sys.executable, str(script), "nonsense"], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(done.returncode, 2)
 
 
 if __name__ == "__main__":
