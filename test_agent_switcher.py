@@ -1034,6 +1034,11 @@ def make_agy(user: str, version: str = "1", wrapped: bool = False) -> switcher.C
 
 
 class AgyBase(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        # A blocked check polls with sleeps; no test may really wait.
+        self.sleep = self.patch(mock.patch.object(switcher.time, "sleep"))
+
     def register_agy(self, name: str, user: str) -> switcher.Credential:
         credential = make_agy(user)
         switcher.register_agy_account(self.paths, name, credential)
@@ -1117,8 +1122,52 @@ class AgySwitchTests(AgyBase):
 
     def test_running_antigravity_blocks_the_switch(self):
         self.processes.return_value = [{"Name": "agy.exe", "ProcessId": 9}]
-        with self.assertRaisesRegex(switcher.SwitchError, r"background agy server.*PID 9"):
+        with self.assertRaisesRegex(switcher.SwitchError, r"close Antigravity first.*PID 9"):
             switcher.switch_agy_account(self.paths, "b")
+        self.assertEqual(self.live_agy(), self.alice)
+
+    def test_a_lingering_agy_that_exits_within_the_wait_does_not_block(self):
+        lingering = [{"Name": "agy.exe", "ProcessId": 9}]
+        self.processes.side_effect = [lingering, lingering, []]
+
+        switcher.switch_agy_account(self.paths, "b")
+
+        self.assertEqual(self.live_agy(), self.bob)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(self.output.getvalue().count("Waiting for agy to exit"), 1)
+
+    def test_agy_that_never_exits_is_refused_after_the_full_wait(self):
+        self.processes.return_value = [
+            {"Name": "agy.exe", "ProcessId": 9, "CommandLine": "agy DUMMY-ARG"}
+        ]
+
+        with self.assertRaises(switcher.SwitchError) as caught:
+            switcher.switch_agy_account(self.paths, "b")
+
+        self.assertEqual(self.sleep.call_count, switcher.ANTIGRAVITY_EXIT_WAIT_SECONDS)
+        self.assertEqual(self.output.getvalue().count("Waiting for agy to exit"), 1)
+        message = str(caught.exception)
+        self.assertIn("agy.exe (PID 9)", message)
+        self.assertIn("Task Manager", message)
+        self.assertIn("agy remote-control", message)
+        self.assertNotIn("DUMMY", message)
+        self.assertEqual(self.live_agy(), self.alice)
+
+    def test_nothing_running_neither_waits_nor_prints(self):
+        switcher.ensure_antigravity_not_running()
+
+        self.sleep.assert_not_called()
+        self.assertNotIn("Waiting", self.output.getvalue())
+
+    def test_a_query_failure_during_the_wait_refuses(self):
+        self.processes.side_effect = [
+            [{"Name": "agy.exe", "ProcessId": 9}],
+            switcher.SwitchError("could not list"),
+        ]
+
+        with self.assertRaisesRegex(switcher.SwitchError, "could not list"):
+            switcher.switch_agy_account(self.paths, "b")
+
         self.assertEqual(self.live_agy(), self.alice)
 
     def test_login_refreshed_while_agy_ran_is_saved(self):

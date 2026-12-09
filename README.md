@@ -29,12 +29,7 @@ The hard part is not copying a file. `codex login` and `codex logout` both revok
 is live, so a naive switcher destroys the account it just saved. `asw` never lets either run
 over a stored login.
 
-> [!IMPORTANT]
-> **This is not a tool for dodging usage limits.** It exists for people who legitimately have
-> separate accounts, such as work and personal, and want one set of sessions and settings. It
-> does not rotate accounts automatically, pool quotas or bypass any restriction. Follow each
-> provider's terms of service. Using extra accounts to get around limits can get them suspended,
-> and the author does not support that use.
+> Follow each provider's terms of service for every account you use.
 
 ## What it does
 
@@ -124,7 +119,8 @@ Read this before using it.
 **Close first.** Close Codex and `agy` windows (and the Codex or Antigravity apps) before
 switching. Codex leaves a background daemon running; if it is the only Codex process left, `asw`
 stops it with `codex app-server daemon stop`, which also ends anything it serves, such as remote
-control. One `asw` per agent can be open at a time. Codex and `agy` can run side by side.
+control. `agy` may take a few seconds to exit after `/exit`, so `asw` waits up to 10 seconds for
+it before refusing. One `asw` per agent can be open at a time. Codex and `agy` can run side by side.
 
 **Codex configuration.** `asw` adds `cli_auth_credentials_store = "file"` to `config.toml` if it
 is unset, after backing the file up. If it is set to another value, `asw` stops and changes

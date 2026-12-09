@@ -47,6 +47,7 @@ AGY_FIELDS = ("name", "email")
 AGY_LIVE = "gemini:antigravity"
 AGY_PREFIX = "AgentSwitcher/agy/"
 AGY_PENDING = AGY_PREFIX + "_pending"
+ANTIGRAVITY_EXIT_WAIT_SECONDS = 10
 KEYRING_PREFIX = b"go-keyring-base64:"
 
 
@@ -504,12 +505,26 @@ def is_antigravity_process(row: dict) -> bool:
     return name.startswith("language_server") and name.endswith(".exe") and "antigravity" in path
 
 
+def running_antigravity_processes() -> list[dict]:
+    return [row for row in query_processes() if is_antigravity_process(row)]
+
+
 def ensure_antigravity_not_running() -> None:
-    running = [row for row in query_processes() if is_antigravity_process(row)]
+    """Refuse while Antigravity runs, after giving a just-quit agy time to exit."""
+    running = running_antigravity_processes()
+    # agy.exe or its shared background server can outlive /exit by a few seconds. A
+    # failing query raises and refuses, so a re-check never passes by guessing.
+    if running:
+        print("Waiting for agy to exit...")
+    for _ in range(ANTIGRAVITY_EXIT_WAIT_SECONDS):
+        if not running:
+            return
+        time.sleep(1)
+        running = running_antigravity_processes()
     if running:
         raise SwitchError(
-            "close Antigravity first, and stop any background agy server (such as remote "
-            f"control). Running: {describe(running)}"
+            "close Antigravity first. A lingering agy background server can be stopped from "
+            f"Task Manager or `agy remote-control`. Running: {describe(running)}"
         )
 
 
