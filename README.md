@@ -11,6 +11,21 @@
   ![License](https://img.shields.io/badge/license-MIT-15181E)
 </div>
 
+## Quickstart
+
+```powershell
+pipx install asw
+cd your-project
+asw codex            # first run: name the login you have; "Add account" for more
+asw auto on          # optional: move to the next account at a limit
+asw agy handoff      # out of Codex quota everywhere? carry on in another agent
+```
+
+`handoff` also works with `codex`, `copilot` and `opencode`. Needs Windows 11, Python 3.11 or
+newer and the agent's own CLI; details under [Install](#install).
+
+## Why
+
 Using a second account in a coding agent usually means logging out and back in, or keeping a
 second config folder with its own history, skills and MCP servers. `asw` keeps one environment
 per agent and swaps only the login.
@@ -21,9 +36,12 @@ per agent and swaps only the login.
 CODING AGENT SWITCHER
 1. Codex
 2. Antigravity
-3. Manage accounts
-4. Auto account: off
-5. Exit
+3. Copilot
+4. OpenCode
+5. Manage accounts
+6. Auto account: off
+7. Tune
+8. Exit
 ```
 
 The hard part is not copying a file. `codex login` and `codex logout` both revoke whatever token
@@ -48,6 +66,54 @@ over a stored login.
   limit window.
 - **Optional auto mode.** Off by default. When on, `asw` starts on the account with the most
   headroom and, when a session ends at its limit, continues it on the next one.
+- **Hands over between agents.** When every account of one agent is used up, `asw` writes down
+  where the session got to, for Antigravity, Codex, Copilot or OpenCode to pick up. See
+  [Handoff](#handoff). `asw` manages no login for Copilot or OpenCode.
+
+## Workflows
+
+These are illustrations, not screenshots: the accounts, dates and thread ID are made up, and grey
+italic lines stand in for what happens inside the agent.
+
+**Continue after a limit, auto on** (`asw auto on`; it is off by default)
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/limit.svg" alt="asw codex starts on the account named work, and the session reaches its usage limit" width="100%"></td>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/switch.svg" alt="After you quit Codex, asw says work hit its limit and switches to personal" width="100%"></td>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/resumed.svg" alt="Codex reopens the same thread on the account named personal" width="100%"></td>
+  </tr>
+</table>
+
+`asw` acts only after Codex exits, so quit Codex once it reports the limit. You do not type a
+resume command. No prompt is sent either, unless the `asw tune` brief rules are on. The daemon
+line appears only when Codex left its background daemon running.
+
+**Continue after a limit, auto off**
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/manual-quit.svg" alt="After you quit Codex, asw prints the command that continues the thread" width="100%"></td>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/manual-pick.svg" alt="Running that command shows the account picker with each account's quota" width="100%"></td>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/resumed.svg" alt="Codex reopens the same thread on the account named personal" width="100%"></td>
+  </tr>
+</table>
+
+**Every account used up: carry on in another agent**
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/handoff-limit.svg" alt="asw codex starts on the only account, and the session reaches its usage limit" width="100%"></td>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/handoff-write.svg" alt="After you quit Codex, asw writes HANDOFF.asw.md and prints how to continue in another agent" width="100%"></td>
+    <td width="33%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/handoff-continue.svg" alt="asw copilot handoff starts Copilot on the handoff file, and it carries on" width="100%"></td>
+  </tr>
+</table>
+
+What moves is a short text extract, not the conversation. See [Handoff](#handoff).
+
+**Quota for every account** (percentages are the share already used)
+
+<img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/list.svg" alt="asw list showing Codex and Antigravity accounts with usage, reset times and last use" width="660">
 
 ## Install
 
@@ -86,9 +152,12 @@ asw                  # menu
 asw codex            # pick a Codex account, start Codex
 asw codex resume     # everything after "codex" goes to Codex
 asw agy -c           # pick an Antigravity account, continue the last conversation
+asw copilot          # start Copilot CLI; arguments are passed through
+asw opencode handoff # start OpenCode on this folder's handoff files
+asw handoff          # only write HANDOFF.asw.md
 asw list             # accounts and their last known quota
 asw auto on          # or off; also an item in the menu
-asw tune             # opt-in: shorter answers, HANDOFF.md, status line, agy model
+asw tune             # opt-in: shorter answers, HANDOFF.md rule, status line, agy model
 asw doctor           # check the setup, with the fix on the same line
 asw --version
 asw --help
@@ -110,25 +179,84 @@ says when the first one resets and shows the normal picker. When a session ends 
   Codex resume sends none either, unless the brief rules from `asw tune` are on: then it carries
   one fixed line, `Continue where you stopped. Read HANDOFF.md first if it exists.`
   This only happens for a plain start (`asw codex`, `asw codex resume [--last|--all]`,
-  `asw agy`, `asw agy -c`); with any other arguments, such as flags, `exec` or a prompt, `asw`
-  only prints the hint.
+  `asw agy`, `asw agy -c`, or `asw codex|agy handoff` with nothing after it); with any other
+  arguments, such as flags, `exec` or a prompt, `asw` only prints the hint.
+
+At a limit with no other account of that agent having headroom, `asw` also writes
+`HANDOFF.asw.md` and prints a `handoff` command for each other installed agent. See
+[Handoff](#handoff).
 
 On first run you are asked to name the login you already have. Use **Add account** for each
 further one, and open the sign-in link in a private browser window so the browser does not reuse
 your current account. For `agy`, sign in and then type `/exit`.
 
+## Copilot and OpenCode
+
+Both are launch-and-continue targets, not switched agents. `asw` stores no login for them, has
+no account picker, shows no quota and never moves to them on its own. Install and sign in with
+the CLI's own commands: GitHub Copilot CLI (`npm install -g @github/copilot`) and OpenCode 2
+(`npm install -g @opencode/cli`).
+
+```powershell
+asw copilot                 # everything after "copilot" goes to Copilot CLI
+asw opencode                # same for OpenCode
+```
+
+Tried on Windows with Copilot CLI 1.0.129 and OpenCode 2.6.7: both ran a prompt through `asw`,
+and Copilot loads the `tune` rules. The interactive `handoff` screens have not been tried by
+hand yet.
+
+## Handoff
+
+```powershell
+asw handoff                 # write HANDOFF.asw.md for this folder
+asw codex handoff           # refresh it, pick an account as usual, start Codex on it
+asw agy handoff             # same for Antigravity
+asw copilot handoff         # same, starting Copilot
+asw opencode handoff        # same, starting OpenCode
+```
+
+**Your code and conversation go to another provider only when you run a `handoff` command.**
+Writing the file is local: `asw` reads the agent's own transcript and calls no model. Starting an
+agent on it sends what it reads to that agent's provider.
+
+`HANDOFF.asw.md` holds the first request, up to three later ones, the last reply, up to 20
+changed files and, for Codex, the last 5 commands with exit codes (no output). It is at most 6000
+characters and may miss things. `asw` writes it at a limit with no other account left, or when
+you run a `handoff` command, from the newest Codex or Antigravity session of exactly this folder.
+The started agent gets a fixed prompt naming the files that exist, for example `Read
+HANDOFF.md, then HANDOFF.asw.md (automatic, from the last session). Check the files before
+continuing.`
+
+- `HANDOFF.md` is yours (or your agent's, with the [Tune](#tune) rules). `asw` never writes it.
+- `asw` overwrites `HANDOFF.asw.md`, but not one it did not write, that is a link, or that git
+  tracks. In a repository it first adds the file to `.git/info/exclude`, so it is not committed
+  by accident, and writes nothing if git would still not ignore it (a `!` rule in a
+  `.gitignore` does that). No tracked file is edited.
+- **Redaction is best effort.** Private keys, JWTs, bearer values, URL credentials, `curl -u`
+  passwords and common key prefixes are replaced, and after a name like `password`, `token`,
+  `api_key` or `Authorization` the rest of the line goes, so it sometimes removes too much. A
+  secret in another shape gets through, so read the file before handing it over if that matters.
+- The transcript formats are the agents' own and can change. If one cannot be read you get a
+  warning and no file.
+
 ## Tune
 
 `asw tune` is opt-in and off until you use it. It is a numbered menu; every change shows the
 exact text or line first and asks `[y/N]`, and turning an item off shows what will be removed
-and asks again. An agent that is not installed is skipped and reported.
+and asks again. An agent that is not installed is skipped and reported. The first two items
+apply to every installed agent: one shows `on` only if all of them have it, and toggling it
+leaves their other items as they are.
 
 1. **Brief answers + HANDOFF.md.** A marked block in Codex's global instructions
-   (`AGENTS.override.md` if it has content, else `AGENTS.md` in the Codex folder) and an
-   `asw`-owned `agy` plugin folder, `~\.gemini\config\plugins\asw-tune`. The rules: no
+   (`AGENTS.override.md` if it has content, else `AGENTS.md` in the Codex folder), an
+   `asw`-owned `agy` plugin folder, `~\.gemini\config\plugins\asw-tune`, an `asw`-owned
+   Copilot file, `~\.copilot\instructions\asw-tune.instructions.md`, and a marked block in
+   OpenCode's `~\.config\opencode\AGENTS.md`. The rules: no
    preamble, short answers, state one assumption instead of stalling, and keep a `HANDOFF.md`
    (goal, state, decisions, next step, under 40 lines, not committed) that the next session
-   reads first. The block sits between `<!-- asw tune start: ... -->` and
+   reads first. That last one is only a rule: the agent is asked to keep the file, and `asw`
+   does not write it. The block sits between `<!-- asw tune start: ... -->` and
    `<!-- asw tune end -->`; `asw` only ever edits what is between them and refuses to touch a
    file with duplicate or unbalanced markers. Turning it off removes the block and the blank line
    `asw` added; the file's BOM and line endings are kept, and a file that is empty afterwards is
@@ -136,7 +264,11 @@ and asks again. An agent that is not installed is skipped and reported.
    too, and the preview names both. The first edit of each file is backed up to
    `AGENTS.md.bak` or `AGENTS.override.md.bak` in `%LOCALAPPDATA%\CodexSwitcher`. Codex must be
    closed: `asw` runs the same check as for a switch and refuses otherwise.
-   `asw` deletes the `agy` plugin folder only if it holds nothing but its own two files.
+   `asw` deletes the `agy` plugin folder only if it holds nothing but its own two files, and for
+   Copilot only its own file. OpenCode's file is edited like Codex's, with its first version
+   backed up to `opencode-AGENTS.md.bak`. If that file does not exist yet and
+   `~\.claude\CLAUDE.md` does, the preview warns you: OpenCode reads `CLAUDE.md` only while it
+   has no global `AGENTS.md`.
 2. **Terse style.** Adds one more rule to the block: drop articles and filler, keep code,
    commands, paths and error text exact. Inspired by
    [caveman](https://github.com/JuliusBrussee/caveman) (MIT); none of its files are copied.
@@ -158,12 +290,24 @@ because none have been measured yet.
 
 `asw doctor` prints one `ok` or `warn` line per check, with the fix on the same line: Python
 3.11+, Codex found with its version and `cli_auth_credentials_store` (never edited), `agy` found
-with its version and saved model, the data folder and its permissions, leftover login copies
+with its version and saved model, the Copilot and OpenCode versions if installed (not having
+them is fine), a warning if `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` is set (Copilot
+then uses that token instead of your login; only the name is printed), a warning if OpenCode is
+1.x, the data folder and its permissions, leftover login copies
 (names only), another `asw` running, and the tune state. It never prints a token. It changes
 none of your agent settings or logins and does not create or fix the data folder; it only makes
 the lock files it needs inside it. It runs `agy --version` and, if you saved a model and `agy`
-is signed in and not running, `agy models`: official commands that contact Google. `asw` itself
-opens no network connections.
+is signed in and not running, `agy models`: official commands that contact Google. It also runs
+`copilot --version` and `opencode --version` if they are installed. `asw` itself opens no
+network connections.
+
+Two of the lines are about what fills the context before you type anything. One gives the size
+and approximate tokens (bytes / 4) of the instruction files Codex loads in the current folder
+(global, plus `AGENTS.md` files from the project root down), and warns above 8 KB or above
+`project_doc_max_bytes` (32 KiB by default). The other names the enabled MCP servers in your
+Codex `config.toml` and `~\.gemini\config\mcp_config.json` and warns above 3 for either; their
+commands, URLs, variables and headers are never printed, and servers added by plugins are not
+counted.
 
 ## How it works
 
@@ -203,12 +347,16 @@ Read this before using it.
   Administrators, backups and malware running as you can read them.
 - Saved `agy` logins are in Windows Credential Manager. Any program running as you can read them.
 - Never run `codex login`, `codex logout` or `/logout` in either agent. `asw` refuses to forward
-  `login` and `logout`.
+  `login` and `logout` to them. Copilot and OpenCode arguments are passed through as they are,
+  since `asw` keeps no login of theirs.
+- `HANDOFF.asw.md` is a plain file in your project holding extracts of a session, with
+  best-effort redaction. See [Handoff](#handoff).
 - `asw` opens no network connections itself. After an agy session it runs `agy usage`, which
   asks Google for your quota (official command, no model tokens). Codex quota is read from local
   session files.
-- `asw tune` edits `AGENTS.md`, `config.toml` and an `agy` plugin folder, only after you
-  confirm, and keeps a backup of each file's first version. `asw doctor` changes none of your agent settings or logins.
+- `asw tune` edits `AGENTS.md`, `config.toml`, an `agy` plugin folder and its own Copilot
+  instruction file, only after you confirm, and keeps a backup of the first version of each file
+  it did not create. `asw doctor` changes none of your agent settings or logins.
 - It relies on undocumented behaviour of both CLIs, which an update can change. Resuming a
   session under another account has worked in testing but neither vendor promises it.
 
@@ -236,10 +384,15 @@ nothing. Arguments mentioning that key are refused. API-key auth is not supporte
 | `auth\_*.json` | spare copies kept so nothing is overwritten silently |
 | `config.toml.bak` | Codex config before the first edit |
 | `AGENTS.md.bak`, `AGENTS.override.md.bak` | each Codex instruction file before the first `asw tune` edit |
+| `opencode-AGENTS.md.bak` | OpenCode's `AGENTS.md` before the first `asw tune` edit |
 
 `asw tune` also writes outside this folder, only after you confirm: the block in Codex's
-`AGENTS.md`, `tui.status_line` in Codex's `config.toml`, and `plugins\asw-tune` under
-`~\.gemini\config`.
+`AGENTS.md`, `tui.status_line` in Codex's `config.toml`, `plugins\asw-tune` under
+`~\.gemini\config`, `instructions\asw-tune.instructions.md` in the Copilot folder, and the block
+in OpenCode's `AGENTS.md`.
+
+The one file `asw` writes into your project is `HANDOFF.asw.md` (see [Handoff](#handoff)), with
+its line in `.git/info/exclude`.
 
 Spare `agy` copies are Credential Manager entries named `AgentSwitcher/agy/_...`. Delete the
 ones you no longer need with `cmdkey /delete:<name>`, but leave `_pending` until you have run
@@ -250,27 +403,24 @@ ones you no longer need with `cmdkey /delete:<name>`, but leave `_pending` until
 | `CODEX_HOME` | Codex folder, default `~\.codex` |
 | `CODEX_SWITCHER_EXE` | specific `codex.exe` |
 | `AGY_SWITCHER_EXE` | specific `agy.exe` |
+| `COPILOT_HOME` | Copilot folder, default `~\.copilot` |
+| `COPILOT_SWITCHER_EXE` | specific `copilot.exe` |
+| `XDG_CONFIG_HOME` | OpenCode's folder is `opencode` under it, default `~\.config` |
+| `OPENCODE_CONFIG_DIR` | OpenCode's folder itself; wins over `XDG_CONFIG_HOME` |
+| `OPENCODE_SWITCHER_EXE` | specific `opencode.exe` |
 
 ## Next
 
 Planned, not built.
 
-**Session handoff between agents**
-- [ ] Build the handoff from the other agent's transcript. The two session formats stay
-  separate.
-
 **Spend fewer tokens** (opt-in, shown before anything is written)
 - [ ] Set Codex auto-compaction (`model_auto_compact_token_limit`), once measured.
-- [ ] Cap stored tool output (`tool_output_token_limit`), so one long log does not fill the context.
-- [ ] Warn when `AGENTS.md` files grow large: they are loaded into every session.
-- [ ] List MCP servers and skills that are enabled but unused: their descriptions cost context.
+- [ ] List skills that are enabled: their descriptions cost context.
 - [ ] Suggest lower reasoning effort for routine work and for subagents.
 - [ ] Measure before and after on the same task, and publish only measured savings.
 
-**More agents**
-- [ ] OpenCode
-- [ ] Claude Code
-- [ ] GitHub Copilot CLI or Kiro CLI, if their logins can be switched safely
+No `tool_output_token_limit` option is planned: Codex already caps a tool's output at 10k
+tokens, and a lower cap would cost quality.
 
 ## Tests
 
@@ -278,8 +428,9 @@ Planned, not built.
 python -m unittest -v
 ```
 
-237 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
-real agents. One test writes and deletes a throwaway `AgentSwitcher-test/<random>` entry in
+285 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
+real agents. The handoff tests use `git` and are skipped where it matters if it is missing. One
+test writes and deletes a throwaway `AgentSwitcher-test/<random>` entry in
 Credential Manager. Quota files that are damaged are treated as empty, and the tests check that
 too.
 

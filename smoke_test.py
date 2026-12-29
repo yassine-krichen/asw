@@ -84,6 +84,10 @@ def main() -> int:
         USERPROFILE=str(root / "home"),
         CODEX_SWITCHER_EXE=sys.executable,
         AGY_SWITCHER_EXE=sys.executable,
+        COPILOT_SWITCHER_EXE=sys.executable,
+        OPENCODE_SWITCHER_EXE=sys.executable,
+        COPILOT_HOME=str(root / "copilot"),
+        XDG_CONFIG_HOME=str(root / "config"),
         PYTHONPATH=str(fake_dir),
         FAKE_CODEX_STATE=str(state),
     )

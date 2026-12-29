@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="300" viewBox="0 0 320 300" role="img" aria-label="2. You quit, asw writes it down" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="13">
+  <title>2. You quit, asw writes it down</title>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="#15181E"/>
+  <path d="M1 30V9a8 8 0 0 1 8-8h302a8 8 0 0 1 8 8v21z" fill="#232730"/>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="none" stroke="#5B616E" stroke-width="1.5"/>
+  <text x="14" y="20" fill="#F4F2EC" font-weight="bold">2. You quit, asw writes it down</text>
+  <text x="14" y="54" xml:space="preserve" fill="#9AA1AD" font-style="italic">[you quit Codex]</text>
+  <text x="14" y="83" xml:space="preserve" fill="#FF5A1F">work hit its 7d limit (resets</text>
+  <text x="14" y="102" xml:space="preserve" fill="#FF5A1F">2027-01-04 09:12). No other</text>
+  <text x="14" y="121" xml:space="preserve" fill="#FF5A1F">account has headroom.</text>
+  <text x="14" y="140" xml:space="preserve" fill="#FF5A1F">Wrote HANDOFF.asw.md from the</text>
+  <text x="14" y="159" xml:space="preserve" fill="#FF5A1F">Codex session.</text>
+  <text x="14" y="188" xml:space="preserve" fill="#F4F2EC">Or continue in Antigravity:</text>
+  <text x="14" y="207" xml:space="preserve" fill="#F4F2EC">asw agy handoff</text>
+  <text x="14" y="226" xml:space="preserve" fill="#F4F2EC">Or continue in Copilot:</text>
+  <text x="14" y="245" xml:space="preserve" fill="#F4F2EC">asw copilot handoff</text>
+</svg>

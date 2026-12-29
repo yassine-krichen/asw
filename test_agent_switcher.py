@@ -88,8 +88,13 @@ class Base(unittest.TestCase):
             # Safety net: an unpatched launch runs Python, never the real Codex.
             "CODEX_SWITCHER_EXE": sys.executable,
             "AGY_SWITCHER_EXE": sys.executable,
+            "COPILOT_SWITCHER_EXE": sys.executable,
+            "OPENCODE_SWITCHER_EXE": sys.executable,
+            "COPILOT_HOME": str(self.root / "copilot"),
+            "XDG_CONFIG_HOME": str(self.root / "config"),
         }
         self.patch(mock.patch.dict(os.environ, env))
+        os.environ.pop("OPENCODE_CONFIG_DIR", None)  # patch.dict puts it back
         # In-memory Credential Manager. Like the real one, targets ignore case.
         self.vault: dict[str, switcher.Credential] = {}
         for name, fake in (
@@ -106,6 +111,8 @@ class Base(unittest.TestCase):
         self.assertTrue(self.paths.data.is_relative_to(self.root))
         # Tune writes agy's plugin folder; it must never reach the real ~/.gemini.
         self.assertTrue(self.paths.gemini_config.is_relative_to(self.root))
+        self.assertTrue(self.paths.copilot_home.is_relative_to(self.root))
+        self.assertTrue(self.paths.opencode_config.is_relative_to(self.root))
         self.paths.codex_home.mkdir()
         switcher.prepare_data_dir(self.paths)
         self.output = io.StringIO()
@@ -427,7 +434,11 @@ class ConfigTests(Base):
 
 
 UNUSED_PATHS = switcher.Paths(
-    Path("no-such-codex-home"), Path("no-such-data"), Path("no-such-gemini-config")
+    Path("no-such-codex-home"),
+    Path("no-such-data"),
+    Path("no-such-gemini-config"),
+    Path("no-such-copilot-home"),
+    Path("no-such-opencode-config"),
 )
 
 
@@ -556,7 +567,7 @@ class CliTests(Base):
         alice = self.register("a", "alice")
         self.set_live(alice)
         # Manage accounts, pick it, confirm, Back, Exit
-        self.answers("3", "1", "y", "1", "6")
+        self.answers("5", "1", "y", "1", "8")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -777,7 +788,7 @@ class LockTests(Base):
 
         def answer(prompt):
             self.assert_free("codex", "agy")
-            return "6"
+            return "8"
 
         self.patch(mock.patch("builtins.input", side_effect=answer))
 
@@ -801,7 +812,7 @@ class LockTests(Base):
         switcher.register_agy_account(self.paths, "g", make_agy("alice"))
         with switcher.single_instance(self.paths, "codex"):
             # Manage, remove the Antigravity entry, then try the Codex one
-            self.answers("3", "2", "y", "1", "y")
+            self.answers("5", "2", "y", "1", "y")
             self.assertEqual(switcher.main([]), 1)
         self.assertEqual(switcher.load_agy_accounts(self.paths), [])
         self.assertEqual(len(switcher.load_accounts(self.paths)), 1)
@@ -886,7 +897,7 @@ class StaleTempTests(Base):
             ]
         for path in stale + kept:
             path.write_bytes(b"DUMMY")
-        self.answers("6", "2", "2")  # Exit the main menu, Back from agy, Back from Codex
+        self.answers("8", "2", "2")  # Exit the main menu, Back from agy, Back from Codex
 
         self.assertEqual(switcher.main([]), 0)
         self.assertEqual(switcher.main(["agy"]), 0)
@@ -1344,7 +1355,7 @@ class AgyCliTests(AgyBase):
         codex = self.register("c", "carol")
         self.set_live_agy(self.register_agy("g", "alice"))
         # Manage accounts, remove the Antigravity entry, Back, Exit
-        self.answers("3", "2", "y", "2", "6")
+        self.answers("5", "2", "y", "2", "8")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -1357,7 +1368,7 @@ class AgyCliTests(AgyBase):
         self.assertEqual(self.snapshot("c"), codex)
 
     def test_main_menu_opens_the_antigravity_menu(self):
-        self.answers("2", "2", "6")  # Antigravity, Back, Exit
+        self.answers("2", "2", "8")  # Antigravity, Back, Exit
         self.assertEqual(switcher.main([]), 0)
         self.assertIn("ANTIGRAVITY", self.output.getvalue())
 
@@ -1425,16 +1436,6 @@ class RealCredentialManagerTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "Windows ACLs")
 class AclTests(Base):
-    def acl_trustees(self, path: Path) -> list[str]:
-        dump = self.root / "acl.txt"
-        subprocess.run(
-            [str(switcher.SYSTEM32 / "icacls.exe"), str(path), "/save", str(dump)],
-            capture_output=True,
-            check=True,
-        )
-        sddl = dump.read_text(encoding="utf-16-le")
-        return re.findall(r"\([^;]*;[^;]*;[^;]*;[^;]*;[^;]*;([^)]+)\)", sddl)
-
     def test_switcher_files_are_accessible_to_the_current_user_only(self):
         self.register("a", "alice")
         switcher.save_setting(self.paths, "auto", True)
@@ -1451,7 +1452,23 @@ class AclTests(Base):
             self.paths.settings,
         ):
             with self.subTest(path=path.name):
-                self.assertEqual(self.acl_trustees(path), [switcher.current_sid()])
+                self.assertEqual(switcher.acl_trustees(path), [switcher.current_sid()])
+
+    def test_restrict_removes_explicit_entries_for_other_accounts(self):
+        folder = self.root / "explicit"
+        folder.mkdir()
+        subprocess.run(
+            [str(switcher.SYSTEM32 / "icacls.exe"), str(folder), "/grant", "*S-1-5-18:(OI)(CI)F"],
+            capture_output=True,
+            check=True,
+        )
+        switcher.restrict(folder)
+        self.assertEqual(switcher.acl_trustees(folder), [switcher.current_sid()])
+
+    def test_sddl_aliases_are_expanded(self):
+        self.assertEqual(switcher.full_sid("SY"), "S-1-5-18")
+        self.assertEqual(switcher.full_sid("S-1-5-18"), "S-1-5-18")
+        self.assertTrue(switcher.full_sid("LA").endswith("-500"))
 
     def test_live_auth_keeps_the_codex_folder_permissions(self):
         self.register("a", "alice")
@@ -1461,7 +1478,7 @@ class AclTests(Base):
         switcher.switch_account(self.paths, "a")
 
         self.assertEqual(
-            self.acl_trustees(self.paths.live_auth), self.acl_trustees(inherited)
+            switcher.acl_trustees(self.paths.live_auth), switcher.acl_trustees(inherited)
         )
 
     def test_icacls_failure_aborts_before_a_secret_is_written(self):
@@ -1804,7 +1821,7 @@ class AutoAccountTests(QuotaBase):
             self.assertFalse(switcher.auto_enabled(self.paths), content)
 
     def test_the_main_menu_toggles_it(self):
-        self.answers("4", "4", "6")  # on, off, Exit
+        self.answers("6", "6", "8")  # on, off, Exit
         self.assertEqual(switcher.main([]), 0)
         text = self.output.getvalue()
         self.assertLess(text.index("Auto account: off"), text.index("Auto account: on"))
@@ -2659,6 +2676,8 @@ class TuneMenuTests(Base):
     def test_turning_one_item_off_rewrites_the_block_with_the_other(self):
         switcher.apply_codex_tune(self.paths, ["brief", "terse"])
         switcher.apply_agy_tune(self.paths, ["brief", "terse"])
+        switcher.apply_copilot_tune(self.paths, ["brief", "terse"])
+        switcher.apply_opencode_tune(self.paths, ["brief", "terse"])
 
         text = self.run_tune("2", "y", "6")  # terse off
 
@@ -2669,6 +2688,8 @@ class TuneMenuTests(Base):
     def test_removing_the_last_item_deletes_the_block_and_the_plugin(self):
         switcher.apply_codex_tune(self.paths, ["terse"])
         switcher.apply_agy_tune(self.paths, ["terse"])
+        switcher.apply_copilot_tune(self.paths, ["terse"])
+        switcher.apply_opencode_tune(self.paths, ["terse"])
         text = self.run_tune("2", "y", "6")
         self.assertIn("This block will be removed", text)
         self.assertFalse(self.paths.codex_instructions.exists())
@@ -2684,10 +2705,10 @@ class TuneMenuTests(Base):
 
     def test_with_no_agent_installed_nothing_is_changed(self):
         missing = switcher.SwitchError("not found")
-        with mock.patch.object(switcher, "codex_command", side_effect=missing):
-            with mock.patch.object(switcher, "agy_command", side_effect=missing):
-                text = self.run_tune("1", "6")
-        self.assertIn("Neither Codex nor Antigravity was found", text)
+        for name in ("codex_command", "agy_command", "copilot_command", "opencode_command"):
+            self.patch(mock.patch.object(switcher, name, side_effect=missing))
+        text = self.run_tune("1", "6")
+        self.assertIn("No supported agent was found", text)
         self.assertIn("Codex status line: Codex not found", text)
 
     def test_the_status_line_item_adds_and_removes_with_confirmation(self):
@@ -2737,9 +2758,9 @@ class TuneMenuTests(Base):
         self.assertFalse(self.paths.codex_instructions.exists())
 
     def test_tune_is_also_in_the_main_menu(self):
-        self.answers("5", "6", "6")  # Tune, Back, Exit
+        self.answers("7", "6", "8")  # Tune, Back, Exit
         self.assertEqual(switcher.main([]), 0)
-        self.assertIn("5. Tune\n6. Exit", self.output.getvalue())
+        self.assertIn("7. Tune\n8. Exit", self.output.getvalue())
         self.assertIn("TUNE", self.output.getvalue())
 
 
@@ -3091,6 +3112,745 @@ class DoctorHonestyTests(AgyBase):
         with mock.patch.object(switcher, "tune_keys", side_effect=PermissionError("denied")):
             status, text = switcher.check_tune(self.paths)
         self.assertEqual((status, text), ("warn", "tune: denied"))
+
+
+class FolderBase(Base):
+    """Runs in a throwaway folder, so a handoff file never lands in this project."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        previous = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, previous)
+        self.launched: list[list[str]] = []
+        self.patch(
+            mock.patch.object(
+                switcher, "run_and_wait", side_effect=lambda c: self.launched.append(c) or 0
+            )
+        )
+        for name in switcher.COPILOT_TOKEN_VARS:
+            os.environ.pop(name, None)  # restored by Base's patch of the environment
+
+
+def item(kind: str, **fields) -> tuple[str, dict]:
+    return "item_completed", {"item": {"type": kind, **fields}}
+
+
+def said(kind: str, text: str) -> tuple[str, dict]:
+    """A UserMessage or AgentMessage in the shape of paginated history."""
+    part = "text" if kind == "UserMessage" else "Text"
+    return item(kind, content=[{"type": part, "text": text}])
+
+
+def write_session(paths, events, thread=None, cwd=None, modified=None, **meta) -> Path:
+    thread = thread or THREAD_IDS[0]
+    folder = paths.codex_home / "sessions" / "2026" / "12" / "09"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"rollout-2026-12-09T10-00-00-{thread}.jsonl"
+    payload = {"id": thread, "cwd": str(cwd or Path.cwd()), "thread_source": "user", **meta}
+    lines = [json.dumps({"type": "session_meta", "payload": payload})]
+    for kind, body in events:
+        lines.append(json.dumps({"type": "event_msg", "payload": {"type": kind, **body}}))
+    path.write_text("\n".join(lines + ["{half a line"]) + "\n", encoding="utf-8")
+    if modified:
+        os.utime(path, (modified, modified))
+    return path
+
+
+def write_agy_session(paths, steps, session="conv-1", folder=None) -> Path:
+    root = paths.gemini_config.parent / "antigravity-cli"
+    logs = root / "brain" / session / ".system_generated" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / "transcript_full.jsonl"
+    path.write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
+    (root / "cache").mkdir(exist_ok=True)
+    index = root / "cache" / "last_conversations.json"
+    index.write_text(json.dumps({str(folder or Path.cwd()): session}))
+    return path
+
+
+def agy_turns(request: str, reply: str) -> list[dict]:
+    wrapped = f"<USER_REQUEST>\n{request}\n</USER_REQUEST>\n"
+    wrapped += "<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"
+    return [
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": wrapped},
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": reply, "thinking": "PRIVATE"},
+    ]
+
+
+class GuestLaunchTests(FolderBase):
+    def test_arguments_are_forwarded_even_login_and_nothing_is_created(self):
+        shutil.rmtree(self.paths.data)
+        self.assertEqual(switcher.main(["copilot", "login"]), 0)
+        self.assertEqual(switcher.main(["opencode", "auth", "logout"]), 0)
+        self.assertEqual(
+            self.launched,
+            [[sys.executable, "login"], [sys.executable, "auth", "logout"]],
+        )
+        self.assertFalse(self.paths.data.exists())
+
+    def test_the_main_menu_starts_each_of_them(self):
+        for answer in ("3", "4"):
+            self.answers(answer)
+            self.assertEqual(switcher.main([]), 0)
+        self.assertEqual(self.launched, [[sys.executable], [sys.executable]])
+
+    def test_the_npm_installs_are_found_and_batch_files_refused(self):
+        del os.environ["COPILOT_SWITCHER_EXE"], os.environ["OPENCODE_SWITCHER_EXE"]
+        modules = self.root / "roaming" / "npm" / "node_modules"
+        loader = modules / "@github" / "copilot" / "npm-loader.js"
+        binary = modules / "@opencode" / "cli" / "bin" / "opencode.exe"
+        for path in (loader, binary):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        with mock.patch.object(switcher, "find_on_path", return_value=r"C:\n\node.exe"):
+            self.assertEqual(switcher.copilot_command(), [r"C:\n\node.exe", str(loader)])
+            self.assertEqual(switcher.opencode_command(), [str(binary)])
+        for name, command in (
+            ("COPILOT_SWITCHER_EXE", switcher.copilot_command),
+            ("OPENCODE_SWITCHER_EXE", switcher.opencode_command),
+        ):
+            os.environ[name] = r"C:\npm\tool.cmd"
+            with self.assertRaises(switcher.SwitchError):
+                command()
+
+    def test_a_missing_cli_is_an_error(self):
+        del os.environ["COPILOT_SWITCHER_EXE"]
+        with mock.patch.object(switcher, "find_on_path", return_value=None):
+            self.assertEqual(switcher.main(["copilot"]), 1)
+        self.assertIn("Copilot CLI not found", self.output.getvalue())
+
+    def test_handoff_with_nothing_to_hand_over_is_refused(self):
+        self.assertEqual(switcher.main(["copilot", "handoff"]), 1)
+        self.assertEqual(self.launched, [])
+        self.assertIn("nothing to hand over", self.output.getvalue())
+
+    def test_a_hand_written_file_alone_is_enough_and_is_never_changed(self):
+        notes = self.work / "HANDOFF.md"
+        notes.write_text("mine")
+        self.assertEqual(switcher.main(["copilot", "handoff"]), 0)
+        self.assertEqual(switcher.main(["opencode", "handoff", "--standalone"]), 0)
+        prompt = switcher.HANDOFF_PROMPTS[True, False]
+        self.assertEqual(
+            self.launched,
+            [
+                [sys.executable, "-i", prompt],
+                [sys.executable, "--prompt", prompt, "--standalone"],
+            ],
+        )
+        self.assertEqual(notes.read_text(), "mine")
+        self.assertFalse((self.work / "HANDOFF.asw.md").exists())
+        self.assertIn("HANDOFF.md was last changed less than a minute ago.", self.output.getvalue())
+
+
+class GuestSetupTests(FolderBase):
+    def test_their_folders_follow_the_variables(self):
+        self.assertEqual(self.paths.copilot_home, self.root / "copilot")
+        self.assertEqual(self.paths.opencode_config, self.root / "config" / "opencode")
+        os.environ["OPENCODE_CONFIG_DIR"] = str(self.root / "elsewhere")
+        self.assertEqual(switcher.default_paths().opencode_config, self.root / "elsewhere")
+        for name in ("OPENCODE_CONFIG_DIR", "COPILOT_HOME", "XDG_CONFIG_HOME"):
+            del os.environ[name]
+        home = self.root / "home"
+        self.assertEqual(switcher.default_paths().copilot_home, home / ".copilot")
+        self.assertEqual(switcher.default_paths().opencode_config, home / ".config" / "opencode")
+
+    def test_turning_off_removes_only_asws_copilot_file(self):
+        theirs = self.paths.copilot_tune_file.with_name("mine.instructions.md")
+        theirs.parent.mkdir(parents=True)
+        theirs.write_text("keep")
+        switcher.apply_copilot_tune(self.paths, ["brief"])
+        self.assertIn("tune start: brief", self.paths.copilot_tune_file.read_text())
+        switcher.apply_copilot_tune(self.paths, [])
+        self.assertFalse(self.paths.copilot_tune_file.exists())
+        self.assertEqual(theirs.read_text(), "keep")
+
+    def test_opencodes_file_is_edited_in_its_markers_with_its_own_backup(self):
+        self.paths.opencode_config.mkdir(parents=True)
+        self.paths.opencode_instructions.write_bytes(b"my rules\n")
+        switcher.apply_opencode_tune(self.paths, ["terse"])
+        switcher.apply_opencode_tune(self.paths, [])
+        self.assertEqual(self.paths.opencode_instructions.read_bytes(), b"my rules\n")
+        self.assertEqual((self.paths.data / "opencode-AGENTS.md.bak").read_bytes(), b"my rules\n")
+        self.assertFalse((self.paths.data / "AGENTS.md.bak").exists())
+
+    def test_an_item_is_on_only_everywhere_and_toggling_keeps_the_others(self):
+        switcher.apply_codex_tune(self.paths, ["brief", "terse"])
+        self.assertEqual(switcher.tune_keys(self.paths), [])
+        self.answers("y")
+        switcher.toggle_text_item(self.paths, "brief")
+        keys = {target.title: found for target, found in switcher.tune_state(self.paths)}
+        self.assertEqual(keys["Codex"], ["brief", "terse"])
+        self.assertEqual(keys["Copilot"], ["brief"])
+        self.assertEqual(keys["OpenCode"], ["brief"])
+        self.assertEqual(switcher.tune_keys(self.paths), ["brief"])
+        self.assertIn("brief, terse (Codex only)", switcher.check_tune(self.paths)[1])
+
+    def test_creating_opencodes_file_warns_about_claude_md(self):
+        claude = self.root / "home" / ".claude" / "CLAUDE.md"
+        claude.parent.mkdir(parents=True)
+        claude.write_text("x")
+        self.answers("n")
+        switcher.toggle_text_item(self.paths, "brief")
+        self.assertIn("makes OpenCode stop reading", self.output.getvalue())
+        self.assertFalse(self.paths.opencode_instructions.exists())
+
+    def test_doctor_reports_token_variables_by_name_only(self):
+        with mock.patch.object(switcher, "command_output", return_value="2.6.7\n"):
+            self.assertEqual(switcher.check_copilot(self.paths), ("ok", "Copilot 2.6.7"))
+            os.environ["GH_TOKEN"] = "DUMMY-TOKEN"
+            status, text = switcher.check_copilot(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("GH_TOKEN", text)
+        self.assertNotIn("DUMMY", text)
+
+    def test_doctor_warns_about_opencode_1_and_accepts_absence(self):
+        with mock.patch.object(switcher, "command_output", return_value="opencode v1.19.6\n"):
+            self.assertEqual(switcher.check_opencode(self.paths)[0], "warn")
+        with mock.patch.object(switcher, "command_output", return_value="opencode v2.1.0\n"):
+            self.assertEqual(switcher.check_opencode(self.paths)[0], "ok")
+        missing = switcher.SwitchError("not found")
+        for name, check in (
+            ("copilot_command", switcher.check_copilot),
+            ("opencode_command", switcher.check_opencode),
+        ):
+            with mock.patch.object(switcher, name, side_effect=missing):
+                self.assertEqual(check(self.paths)[0], "ok")
+
+
+class HandoffContentTests(FolderBase):
+    def handoff(self) -> str:
+        self.assertIs(switcher.write_handoff(lambda: switcher.latest_sources(self.paths)), True)
+        return (self.work / "HANDOFF.asw.md").read_text(encoding="utf-8")
+
+    def test_a_paginated_codex_session(self):
+        write_session(
+            self.paths,
+            [
+                said("UserMessage", "Add a login page"),
+                said("AgentMessage", "Looking."),
+                item(
+                    "CommandExecution",
+                    command=["pwsh", "-Command", "npm test"],
+                    status="failed",
+                    exit_code=1,
+                    aggregated_output="SECRET-OUTPUT",
+                ),
+                item("FileChange", changes={"src/login.ts": {"type": "add"}}),
+                said("UserMessage", "Use the existing form"),
+                said("AgentMessage", "Form wired, one test fails."),
+            ],
+        )
+        text = self.handoff()
+        self.assertTrue(text.startswith(switcher.HANDOFF_MARK + "\n\n# Handoff from Codex\n"))
+        self.assertIn("may be incomplete", text)
+        self.assertIn("## Goal\n\n> Add a login page", text)
+        self.assertIn("## Later requests\n\n> Use the existing form", text)
+        self.assertIn("## Last reply\n\n> Form wired, one test fails.", text)
+        self.assertIn("- src/login.ts", text)
+        self.assertIn("- `npm test` (exit 1)", text)
+        self.assertNotIn("SECRET-OUTPUT", text)
+
+    def test_a_legacy_codex_session_and_function_calls_are_ignored(self):
+        path = write_session(
+            self.paths,
+            [
+                ("user_message", {"message": "Fix the bug"}),
+                ("agent_message", {"message": "Fixed."}),
+                ("patch_apply_end", {"changes": {"a.py": {"type": "update"}}}),
+            ],
+        )
+        with path.open("a", encoding="utf-8") as handle:
+            call = {"type": "function_call", "arguments": "DUMMY-ARGUMENT"}
+            handle.write("\n" + json.dumps({"type": "response_item", "payload": call}) + "\n")
+        text = self.handoff()
+        for expected in ("> Fix the bug", "> Fixed.", "- a.py"):
+            self.assertIn(expected, text)
+        self.assertNotIn("DUMMY", text)
+
+    def test_an_agy_session_without_its_thinking(self):
+        write_agy_session(self.paths, agy_turns("Draw a logo", "Here is a sketch."))
+        text = self.handoff()
+        self.assertIn("# Handoff from Antigravity", text)
+        self.assertIn("> Draw a logo", text)
+        self.assertIn("> Here is a sketch.", text)
+        self.assertNotIn("PRIVATE", text)
+        self.assertNotIn("ADDITIONAL_METADATA", text)
+
+    def test_asws_own_prompts_are_not_requests_and_the_goal_is_carried_over(self):
+        write_session(self.paths, [said("UserMessage", "Build it"), said("AgentMessage", "ok")])
+        self.handoff()
+        write_session(
+            self.paths,
+            [
+                said("UserMessage", switcher.HANDOFF_PROMPTS[False, True]),
+                said("AgentMessage", "Carrying on."),
+                said("UserMessage", switcher.RESUME_PROMPT),
+                said("UserMessage", "Now add tests"),
+            ],
+            thread=THREAD_IDS[1],
+            modified=time.time() + 5,
+        )
+        text = self.handoff()
+        self.assertIn("## Goal\n\n> Build it", text)
+        self.assertIn("## Later requests\n\n> Now add tests", text)
+        self.assertNotIn("Check the files", text)
+        self.assertNotIn("Continue where you stopped", text)
+
+    def test_secrets_are_redacted_before_anything_is_cut(self):
+        secrets = [
+            "-----BEGIN RSA PRIVATE KEY-----\nDUMMYKEYBODY\n-----END RSA PRIVATE KEY-----",
+            "eyJDUMMY.eyJDUMMY.DUMMYSIG",
+            "Authorization: Bearer DUMMYBEARER123",
+            "postgres://user:DUMMYPASS@host/db",
+            "sk-DUMMY1234567890",
+            "ghp_DUMMY1234567890",
+            "gho_DUMMY1234567890",
+            "github_pat_DUMMY1234567890",
+            "AKIADUMMY1234567890",
+            "AIzaDUMMY1234567890",
+            "xoxb-DUMMY1234567890",
+            "ya29.DUMMY1234567890",
+            "password=DUMMYPW",
+            "TOKEN: 'DUMMY quoted'",
+            '"api_key": "DUMMYJSON"',
+            "AWS_SECRET_ACCESS_KEY=DUMMYAWS",
+            "--token DUMMYFLAG",
+        ]
+        for secret in secrets:
+            with self.subTest(secret=secret[:12]):
+                self.assertNotIn("DUMMY", switcher.scrub(f"before {secret} after"))
+        self.assertEqual(switcher.scrub("password=x y\nafter"), "password=[redacted]\nafter")
+        # A key cut off at the limit must not survive the cut.
+        long = "x" * 700 + " -----BEGIN PRIVATE KEY-----\n" + "DUMMY" * 100
+        command = item("CommandExecution", command=["sh", "-c", "ghp_DUMMY1234567890"], exit_code=0)
+        write_session(
+            self.paths,
+            [
+                said("UserMessage", long),
+                said("AgentMessage", "\n".join(secrets)),
+                command,
+                item("FileChange", changes={"token=DUMMYFILE": {"type": "add"}}),
+            ],
+        )
+        self.assertNotIn("DUMMY", self.handoff())
+
+    def test_no_part_of_a_secret_survives_in_any_of_these_shapes(self):
+        secrets = [
+            r'{\"password\": \"DUMMY1\"}',
+            r'secret=\"DUMMY2\"',
+            r'{\\\"api_key\\\": \\\"DUMMY3\\\"}',
+            "password=DUMMY4,DUMMYtail",
+            "password=DUMMY5;DUMMYtail",
+            'password=DUMMY6"DUMMYtail',
+            "secret: 'DUMMY7 with DUMMYtail'",
+            'os.environ["API_KEY"] = "DUMMY8"',
+            "password:\n  DUMMY9",
+            "Authorization: Basic DUMMYBASIC",
+            "Authorization: token DUMMYTOKEN",
+            '-H "Authorization: Basic DUMMYHEADER"',
+            "Bearer DUMMY,DUMMY;tail",
+            "ghu_DUMMY1234567",
+            "ghs_DUMMY1234567",
+            "ghr_DUMMY1234567",
+            "glpat-DUMMY1234567",
+            "npm_DUMMY1234567",
+            "hf_DUMMY1234567",
+            "gsk_DUMMY1234567",
+            "sk_live_DUMMY1234567",
+            "ASIADUMMY1234567",
+            "key_ghp_DUMMY1234567",
+            "AccountKey=DUMMYACCOUNT==;EndpointSuffix=x",
+            "access_key: DUMMYACCESS",
+            "PRIVATE_KEY=DUMMYPRIVATE",
+            "DB_PASS=DUMMYDB",
+            "pwd=DUMMYPWD",
+            "https://DUMMYTOKEN@github.com/o/r.git",
+            "postgres://user:DUM@MY/DUMMY@host/db",
+            "curl -u user:DUMMYCURL https://host",
+            "curl --user 'me:DUMMY,DUMMY' https://host",
+            "curl -uuser:DUMMYJOINED https://host",
+            "--password DUMMY,DUMMYtail --verbose",
+            "gh auth login --with-secret DUMMYFLAG",
+        ]
+        for secret in secrets:
+            with self.subTest(secret=secret):
+                self.assertNotIn("DUMMY", switcher.scrub(f"before {secret}\nafter"))
+                self.assertTrue(switcher.scrub(f"{secret}\nafter").endswith("after"))
+        for harmless in ("git push -u origin main", "risk-assessment", "https://host/a@b"):
+            self.assertEqual(switcher.scrub(harmless), harmless)
+        once = switcher.scrub("password=DUMMY and https://DUMMY@host")
+        self.assertEqual(switcher.scrub(once), once)
+
+    def test_long_runs_are_scrubbed_in_reasonable_time(self):
+        runs = ["-", "--", "token", "--token", "eyJ", "eyJ.", "://", "://a:", "-----BEGIN ",
+                "bearer ", "-u ", "password ", "a", " ", "_pass", "sk-"]
+        start = time.time()
+        for run in runs:
+            switcher.scrub(run * (20_000 // len(run)))
+        self.assertLess(time.time() - start, 5)
+
+    def test_the_file_is_capped_dropping_commands_then_older_requests(self):
+        events = [said("UserMessage", "goal " * 400)]
+        events += [said("UserMessage", f"request{n} " * 100) for n in range(3)]
+        events.append(said("AgentMessage", "START " + "r" * 4000 + " END"))
+        for n in range(8):
+            events.append(item("CommandExecution", command=[f"cmd{n} " + "c" * 300], exit_code=0))
+        changes = {f"folder/file{n:02d}-" + "n" * 90: {"type": "add"} for n in range(30)}
+        events.append(item("FileChange", changes=changes))
+        write_session(self.paths, events)
+        text = self.handoff()
+        self.assertLessEqual(len(text), switcher.HANDOFF_LIMIT)
+        self.assertNotIn("## Last commands", text)
+        self.assertIn("request2", text)
+        self.assertNotIn("request0", text)
+        self.assertIn("> START", text)
+        self.assertIn(" END", text)
+        self.assertEqual(text.count("- folder/file"), 20)
+
+    def test_control_characters_and_headings_cannot_shape_the_file(self):
+        write_session(self.paths, [said("UserMessage", "a\x1b[31m\n## Goal\nb\ud800")])
+        self.assertIn("> a[31m\n> ## Goal\n> b\n", self.handoff())
+
+
+class HandoffSafetyTests(FolderBase):
+    def setUp(self) -> None:
+        super().setUp()
+        write_session(self.paths, [said("UserMessage", "Do it"), said("AgentMessage", "Done")])
+        self.target = self.work / "HANDOFF.asw.md"
+
+    def write(self):
+        return switcher.write_handoff(lambda: switcher.latest_sources(self.paths))
+
+    def git(self, *arguments: str, folder: Path | None = None) -> str:
+        done = subprocess.run(
+            ["git", "-C", str(folder or self.work), *arguments],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return done.stdout
+
+    def test_a_file_asw_did_not_write_is_left_alone(self):
+        self.target.write_text("mine")
+        self.assertIs(self.write(), False)
+        self.assertEqual(self.target.read_text(), "mine")
+        self.assertIn("no handoff written", self.output.getvalue())
+
+    def test_a_link_is_left_alone(self):
+        with mock.patch.object(os.path, "islink", return_value=True):
+            self.assertIs(self.write(), False)
+        self.assertFalse(self.target.exists())
+
+    def test_its_own_file_is_rewritten(self):
+        self.assertIs(self.write(), True)
+        self.assertIs(self.write(), True)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_it_is_kept_out_of_git_through_the_exclude_file_once(self):
+        self.git("init", "-q", folder=self.work)
+        inner = self.work / "pkg [1]"
+        inner.mkdir()
+        (inner / "new.txt").write_text("x")
+        os.chdir(inner)
+        self.addCleanup(os.chdir, self.work)
+        write_session(self.paths, [said("UserMessage", "Do it")], thread=THREAD_IDS[1])
+        self.assertIs(self.write(), True)
+        self.assertIs(self.write(), True)
+        exclude = (self.work / ".git" / "info" / "exclude").read_text()
+        self.assertEqual(exclude.count("HANDOFF.asw.md"), 1)
+        self.assertIn("/pkg \\[1]/HANDOFF.asw.md", exclude)
+        status = self.git("status", "--porcelain", "-uall")
+        self.assertNotIn("HANDOFF", status)
+        self.assertIn("- pkg [1]/", (inner / "HANDOFF.asw.md").read_text())
+        self.assertFalse((self.work / ".gitignore").exists())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_tracked_file_is_never_rewritten(self):
+        self.git("init", "-q")
+        self.target.write_text(switcher.HANDOFF_MARK + "\nold\n")
+        self.git("add", "-f", "HANDOFF.asw.md")
+        self.assertIs(self.write(), False)
+        self.assertEqual(self.target.read_text(), switcher.HANDOFF_MARK + "\nold\n")
+        self.assertIn("tracked by git", self.output.getvalue())
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_gitignore_negation_means_nothing_is_written(self):
+        self.git("init", "-q")
+        (self.work / ".gitignore").write_text("!HANDOFF.asw.md\n")
+        self.assertIs(self.write(), False)
+        self.assertFalse(self.target.exists())
+        self.assertIn("would not ignore", self.output.getvalue())
+
+    def test_a_warning_survives_a_console_that_cannot_show_it(self):
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        failure = OSError("\u4e2d\u6587 folder")
+        with contextlib.redirect_stdout(stream):
+            with mock.patch.object(switcher, "render_handoff", side_effect=failure):
+                self.assertIs(self.write(), False)
+            stream.flush()
+        self.assertIn(b"no handoff written: ?? folder", stream.buffer.getvalue())
+
+    def test_in_a_repository_where_git_fails_nothing_is_written(self):
+        (self.work / ".git").mkdir()  # not a real repository
+        self.assertIs(self.write(), False)
+        self.assertFalse(self.target.exists())
+
+    def test_an_unexpected_failure_is_a_warning_without_the_transcript_text(self):
+        with mock.patch.object(switcher, "render_handoff", side_effect=ValueError("DUMMY")):
+            self.assertIs(self.write(), False)
+        self.assertIn("no handoff written: ValueError", self.output.getvalue())
+        self.assertNotIn("DUMMY", self.output.getvalue())
+
+
+class HandoffSessionTests(FolderBase):
+    def goal(self) -> str:
+        switcher.write_handoff(lambda: switcher.latest_sources(self.paths))
+        return (self.work / "HANDOFF.asw.md").read_text()
+
+    def test_the_newest_session_of_exactly_this_folder_is_used(self):
+        now = time.time()
+        for number, (cwd, meta) in enumerate(
+            (
+                (self.work, {}),
+                (self.root, {}),
+                (self.work / "sub", {}),
+                (self.work, {"source": {"subagent": "review"}}),
+                (self.work, {"thread_source": "subagent"}),
+            )
+        ):
+            events = [said("UserMessage", f"session {number}")]
+            write_session(
+                self.paths, events, THREAD_IDS[number], cwd, now - 100 + number, **meta
+            )
+        write_session(self.paths, [], THREAD_IDS[9], modified=now)  # opened, never used
+        self.assertIn("> session 0", self.goal())
+
+    def test_the_newer_of_the_two_agents_wins(self):
+        write_session(self.paths, [said("UserMessage", "from codex")], modified=time.time() - 60)
+        write_agy_session(self.paths, agy_turns("from agy", "ok"))
+        self.assertIn("> from agy", self.goal())
+
+    def test_agy_conversations_of_other_folders_are_not_used(self):
+        write_agy_session(self.paths, agy_turns("elsewhere", "ok"), folder=self.root)
+        self.assertEqual(switcher.main(["handoff"]), 1)
+        self.assertIn("nothing written", self.output.getvalue())
+
+    def test_asw_handoff_writes_the_file_and_starts_nothing(self):
+        write_session(self.paths, [said("UserMessage", "Do it")])
+        self.assertEqual(switcher.main(["handoff"]), 0)
+        self.assertTrue((self.work / "HANDOFF.asw.md").exists())
+        self.assertFalse((self.work / "HANDOFF.md").exists())
+        self.assertEqual(self.launched, [])
+
+    def test_a_guest_handoff_refreshes_and_names_both_files(self):
+        (self.work / "HANDOFF.md").write_text("notes")
+        write_session(self.paths, [said("UserMessage", "Do it")])
+        self.assertEqual(switcher.main(["copilot", "handoff"]), 0)
+        self.assertEqual(
+            self.launched, [[sys.executable, "-i", switcher.HANDOFF_PROMPTS[True, True]]]
+        )
+        self.assertEqual((self.work / "HANDOFF.md").read_text(), "notes")
+
+    def test_an_old_file_that_was_not_refreshed_is_announced_with_its_age(self):
+        old = self.work / "HANDOFF.asw.md"
+        old.write_text(switcher.HANDOFF_MARK + "\nold\n")
+        os.utime(old, (time.time() - 3 * 86400,) * 2)
+        self.assertEqual(switcher.main(["copilot", "handoff"]), 0)  # no session to refresh from
+        self.assertIn("not refreshed: it was written 3 days ago", self.output.getvalue())
+
+        write_session(self.paths, [said("UserMessage", "Do it")])
+        self.output.truncate(0)
+        with mock.patch.object(switcher, "render_handoff", side_effect=ValueError):
+            self.assertEqual(switcher.main(["copilot", "handoff"]), 0)
+        self.assertIn("not refreshed", self.output.getvalue())
+
+        self.output.truncate(0)
+        self.assertEqual(switcher.main(["copilot", "handoff"]), 0)
+        self.assertNotIn("not refreshed", self.output.getvalue())
+
+    def test_codex_and_agy_get_the_prompt_through_their_usual_account_menu(self):
+        self.register("a", "alice")
+        switcher.register_agy_account(self.paths, "g", make_agy("alice"))
+        write_session(self.paths, [said("UserMessage", "Do it")])
+        prompt = switcher.HANDOFF_PROMPTS[False, True]
+        for agent, runner, expected in (
+            ("codex", "run_codex", [prompt]),
+            ("agy", "run_agy", ["-i", prompt]),
+        ):
+            with self.subTest(agent):
+                self.answers("1")
+                with mock.patch.object(switcher, runner, return_value=0) as run:
+                    with mock.patch.object(switcher, "read_agy_usage", return_value=None):
+                        self.assertEqual(switcher.main([agent, "handoff"]), 0)
+                run.assert_called_once_with(expected)
+
+
+class HandoffAtLimitTests(FolderBase, QuotaBase):
+    def codex_at(self, used_by_name: dict[str, float], code: int = 0, meta_cwd=None) -> list:
+        calls = []
+
+        def run(args):
+            name = switcher.live_codex_name(self.paths, switcher.load_accounts(self.paths))
+            calls.append((name, args))
+            limits = {"primary": {"used_percent": used_by_name[name], "window_minutes": 10080}}
+            events = [
+                said("UserMessage", f"task of {name}"),
+                said("AgentMessage", "half done"),
+                ("token_count", {"rate_limits": limits}),
+            ]
+            write_session(self.paths, events, THREAD_IDS[len(calls)], meta_cwd)
+            return code
+
+        self.patch(mock.patch.object(switcher, "run_codex", side_effect=run))
+        return calls
+
+    def file(self) -> Path:
+        return self.work / "HANDOFF.asw.md"
+
+    def test_with_no_headroom_left_it_is_written_and_the_commands_follow(self):
+        for auto in (False, True):
+            with self.subTest(auto=auto):
+                self.fresh()
+                self.file().unlink(missing_ok=True)
+                self.paths.registry.unlink(missing_ok=True)
+                self.register("a", "alice")
+                switcher.save_setting(self.paths, "auto", auto)
+                self.codex_at({"a": 100}, code=7)
+                if not auto:
+                    self.answers("1")
+                self.assertEqual(switcher.main(["codex"]), 7)
+                self.assertIn("> task of a", self.file().read_text())
+                text = self.output.getvalue()
+                self.assertLess(text.index("Wrote HANDOFF.asw.md"), text.index("Or continue in"))
+                self.assertIn("Or continue in Copilot: asw copilot handoff", text)
+                self.assertIn("Or continue in Antigravity: asw agy handoff", text)
+                self.assertNotIn("asw codex handoff", text)
+
+    def test_with_headroom_nothing_is_written(self):
+        for auto in (False, True):
+            with self.subTest(auto=auto):
+                self.fresh()
+                self.paths.registry.unlink(missing_ok=True)
+                self.two_accounts()
+                switcher.save_setting(self.paths, "auto", auto)
+                self.codex_at({"a": 100, "b": 1})
+                if not auto:
+                    self.answers("1")
+                self.assertEqual(switcher.main(["codex"]), 0)
+                self.assertFalse(self.file().exists())
+
+    def test_accounts_that_cannot_be_checked_keep_the_hint_and_the_exit_code(self):
+        for auto in (False, True):
+            with self.subTest(auto=auto):
+                self.fresh()
+                self.paths.registry.unlink(missing_ok=True)
+                self.two_accounts()
+                switcher.save_setting(self.paths, "auto", auto)
+                self.codex_at({"a": 100, "b": 1}, code=5)
+                if not auto:
+                    self.answers("1")
+                real = switcher.pick_by_headroom
+
+                def pick(paths, agent, skip=()):
+                    if skip:  # only the check after the session fails
+                        raise switcher.SwitchError("accounts.json is damaged")
+                    return real(paths, agent)
+
+                with mock.patch.object(switcher, "pick_by_headroom", side_effect=pick):
+                    self.assertEqual(switcher.main(["codex"]), 5)
+                text = self.output.getvalue()
+                self.assertIn("could not check the other accounts", text)
+                self.assertIn("Continue elsewhere: asw codex resume ", text)
+                self.assertFalse(self.file().exists())
+
+    def test_a_handoff_start_is_still_continued_on_the_next_account(self):
+        self.two_accounts()
+        switcher.save_setting(self.paths, "auto", True)
+        (self.work / "HANDOFF.md").write_text("notes")
+        calls = self.codex_at({"a": 100, "b": 1})
+        self.assertEqual(switcher.main(["codex", "handoff"]), 0)
+        self.assertEqual(
+            calls,
+            [("a", [switcher.HANDOFF_PROMPTS[True, False]]), ("b", ["resume", THREAD_IDS[1]])],
+        )
+
+    def test_a_session_from_another_folder_gives_a_warning_and_keeps_the_exit_code(self):
+        self.register("a", "alice")
+        write_session(self.paths, [said("UserMessage", "older")], THREAD_IDS[20])
+        self.codex_at({"a": 100}, code=3, meta_cwd=self.root)
+        self.answers("1")
+        self.assertEqual(switcher.main(["codex"]), 3)
+        self.assertFalse(self.file().exists())
+        self.assertIn("did not run in this folder", self.output.getvalue())
+
+    def test_agy_uses_only_a_conversation_touched_by_this_session(self):
+        switcher.register_agy_account(self.paths, "g", make_agy("alice"))
+        path = write_agy_session(self.paths, agy_turns("old task", "ok"))
+        os.utime(path, (time.time() - 3600,) * 2)
+        reading = switcher.make_reading(None, [{"label": "7d", "used": 100}], False)
+        self.patch(mock.patch.object(switcher, "run_agy", return_value=0))
+        self.patch(mock.patch.object(switcher, "read_agy_usage", return_value=reading))
+        self.answers("1")
+        self.assertEqual(switcher.main(["agy"]), 0)
+        self.assertFalse(self.file().exists())
+        self.assertIn("no handoff written", self.output.getvalue())
+
+
+class DoctorContextTests(FolderBase):
+    def test_instruction_files_are_measured_from_the_root_down(self):
+        self.assertEqual(switcher.check_instructions(self.paths)[0], "ok")
+        (self.work / ".git").mkdir()
+        inner = self.work / "a"
+        inner.mkdir()
+        (self.paths.codex_home / "AGENTS.md").write_bytes(b"g" * 100)
+        (self.work / "AGENTS.md").write_bytes(b"r" * 200)
+        (inner / "AGENTS.md").write_bytes(b"i" * 9000)
+        (inner / "AGENTS.override.md").write_bytes(b"o" * 300)
+        os.chdir(inner)
+        self.addCleanup(os.chdir, self.work)
+        status, text = switcher.check_instructions(self.paths)
+        self.assertEqual(status, "ok")
+        self.assertIn("600 bytes (about 150 tokens)", text)
+
+        (inner / "AGENTS.override.md").unlink()
+        status, text = switcher.check_instructions(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("Every session pays", text)
+
+        self.paths.config.write_text("project_doc_max_bytes = 1000\n")
+        status, text = switcher.check_instructions(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("project_doc_max_bytes (1,000)", text)
+
+    def test_mcp_servers_are_named_and_counted_without_their_settings(self):
+        config = "".join(
+            f'[mcp_servers.s{n}]\ncommand = "DUMMY"\nenv = {{ K = "DUMMY" }}\n' for n in range(3)
+        )
+        self.paths.config.write_text(config + '[mcp_servers.off]\nenabled = false\n')
+        agy = self.paths.gemini_config / "mcp_config.json"
+        agy.parent.mkdir(parents=True)
+        agy.write_bytes(b"")
+        status, text = switcher.check_mcp(self.paths)
+        self.assertEqual(status, "ok")
+        self.assertIn("Codex 3 (s0, s1, s2), agy 0", text)
+        self.assertIn("plugins are not counted", text)
+
+        servers = {f"g{n}": {"serverUrl": "https://DUMMY", "headers": {}} for n in range(4)}
+        servers["off"] = {"disabled": True}
+        agy.write_text(json.dumps({"mcpServers": servers}))
+        status, text = switcher.check_mcp(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("agy 4 (g0, g1, g2, g3)", text)
+        self.assertNotIn("DUMMY", text)
+
+        agy.write_text("{DUMMY")
+        status, text = switcher.check_mcp(self.paths)
+        self.assertEqual(status, "warn")
+        self.assertIn("agy could not read", text)
+        self.assertNotIn("DUMMY", text)
 
 
 class ScriptEntryPoint(unittest.TestCase):

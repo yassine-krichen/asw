@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="300" viewBox="0 0 320 300" role="img" aria-label="2. You quit, asw switches" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="13">
+  <title>2. You quit, asw switches</title>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="#15181E"/>
+  <path d="M1 30V9a8 8 0 0 1 8-8h302a8 8 0 0 1 8 8v21z" fill="#232730"/>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="none" stroke="#5B616E" stroke-width="1.5"/>
+  <text x="14" y="20" fill="#F4F2EC" font-weight="bold">2. You quit, asw switches</text>
+  <text x="14" y="54" xml:space="preserve" fill="#9AA1AD" font-style="italic">[you quit Codex]</text>
+  <text x="14" y="92" xml:space="preserve" fill="#FF5A1F">work hit its limit. Switching to</text>
+  <text x="14" y="111" xml:space="preserve" fill="#FF5A1F">personal and resuming.</text>
+  <text x="14" y="130" xml:space="preserve" fill="#F4F2EC">Stopping the Codex background daemon</text>
+  <text x="14" y="149" xml:space="preserve" fill="#F4F2EC">(codex app-server daemon stop).</text>
+</svg>

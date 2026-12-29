@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="298" viewBox="0 0 660 298" role="img" aria-label="Quota at a glance" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="13">
+  <title>Quota at a glance</title>
+  <rect x="1" y="1" width="658" height="296" rx="8" fill="#15181E"/>
+  <path d="M1 30V9a8 8 0 0 1 8-8h642a8 8 0 0 1 8 8v21z" fill="#232730"/>
+  <rect x="1" y="1" width="658" height="296" rx="8" fill="none" stroke="#5B616E" stroke-width="1.5"/>
+  <text x="14" y="20" fill="#F4F2EC" font-weight="bold">Quota at a glance</text>
+  <text x="14" y="54" xml:space="preserve" fill="#F4F2EC" font-weight="bold"><tspan fill="#FF5A1F">&gt; </tspan>asw list</text>
+  <text x="14" y="92" xml:space="preserve" fill="#F4F2EC">CODEX</text>
+  <text x="14" y="111" xml:space="preserve" fill="#F4F2EC">  personal  plus  7d 70% (resets 2027-01-02 18:30)  last used 2026-12-28 21:40</text>
+  <text x="14" y="130" xml:space="preserve" fill="#F4F2EC">* work      plus  7d 100% (resets 2027-01-04 09:12)  last used 2026-12-29 14:03</text>
+  <text x="14" y="149" xml:space="preserve" fill="#F4F2EC">  spare     no reading yet</text>
+  <text x="14" y="187" xml:space="preserve" fill="#F4F2EC">ANTIGRAVITY</text>
+  <text x="14" y="206" xml:space="preserve" fill="#F4F2EC">* main    7d 35% (resets 2027-01-03 08:00)  last used 2026-12-27 11:15</text>
+  <text x="14" y="225" xml:space="preserve" fill="#F4F2EC">  second  7d reset  last used 2026-12-19 17:52</text>
+  <text x="14" y="263" xml:space="preserve" fill="#F4F2EC">Readings are from the end of each account's last session.</text>
+  <text x="14" y="282" xml:space="preserve" fill="#F4F2EC">Auto account: on (asw auto on|off)</text>
+</svg>

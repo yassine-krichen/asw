@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="300" viewBox="0 0 320 300" role="img" aria-label="3. Copilot carries on" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="13">
+  <title>3. Copilot carries on</title>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="#15181E"/>
+  <path d="M1 30V9a8 8 0 0 1 8-8h302a8 8 0 0 1 8 8v21z" fill="#232730"/>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="none" stroke="#5B616E" stroke-width="1.5"/>
+  <text x="14" y="20" fill="#F4F2EC" font-weight="bold">3. Copilot carries on</text>
+  <text x="14" y="54" xml:space="preserve" fill="#F4F2EC" font-weight="bold"><tspan fill="#FF5A1F">&gt; </tspan>asw copilot handoff</text>
+  <text x="14" y="73" xml:space="preserve" fill="#F4F2EC">Wrote HANDOFF.asw.md from the</text>
+  <text x="14" y="92" xml:space="preserve" fill="#F4F2EC">Codex session.</text>
+  <text x="14" y="121" xml:space="preserve" fill="#9AA1AD" font-style="italic">[Copilot opens with this prompt]</text>
+  <text x="14" y="150" xml:space="preserve" fill="#9AA1AD" font-style="italic">&gt; Read HANDOFF.asw.md (automatic,</text>
+  <text x="14" y="169" xml:space="preserve" fill="#9AA1AD" font-style="italic">  from the last session). Check</text>
+  <text x="14" y="188" xml:space="preserve" fill="#9AA1AD" font-style="italic">  the files before continuing.</text>
+  <text x="14" y="217" xml:space="preserve" fill="#9AA1AD" font-style="italic">[Copilot carries on]</text>
+</svg>

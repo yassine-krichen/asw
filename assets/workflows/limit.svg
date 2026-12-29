@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="300" viewBox="0 0 320 300" role="img" aria-label="1. Codex hits its limit" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="13">
+  <title>1. Codex hits its limit</title>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="#15181E"/>
+  <path d="M1 30V9a8 8 0 0 1 8-8h302a8 8 0 0 1 8 8v21z" fill="#232730"/>
+  <rect x="1" y="1" width="318" height="298" rx="8" fill="none" stroke="#5B616E" stroke-width="1.5"/>
+  <text x="14" y="20" fill="#F4F2EC" font-weight="bold">1. Codex hits its limit</text>
+  <text x="14" y="54" xml:space="preserve" fill="#F4F2EC" font-weight="bold"><tspan fill="#FF5A1F">&gt; </tspan>asw codex</text>
+  <text x="14" y="73" xml:space="preserve" fill="#F4F2EC">Auto account: work (7d 62%)</text>
+  <text x="14" y="111" xml:space="preserve" fill="#9AA1AD" font-style="italic">[Codex opens in this terminal]</text>
+  <text x="14" y="149" xml:space="preserve" fill="#9AA1AD" font-style="italic">&gt; fix the failing date test</text>
+  <text x="14" y="187" xml:space="preserve" fill="#9AA1AD" font-style="italic">[Codex works on it]</text>
+  <text x="14" y="225" xml:space="preserve" fill="#9AA1AD" font-style="italic">[Codex says the usage limit</text>
+  <text x="14" y="244" xml:space="preserve" fill="#9AA1AD" font-style="italic"> is reached]</text>
+</svg>

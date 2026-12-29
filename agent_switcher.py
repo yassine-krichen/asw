@@ -1,5 +1,7 @@
 """Switch accounts for Codex CLI and Antigravity CLI. Windows only, stdlib only.
 
+Copilot CLI and OpenCode are only started and tuned: asw keeps no login for them.
+
 No error message or log line here may include the content of an auth file, a config file
 or a credential.
 """
@@ -7,6 +9,7 @@ or a credential.
 import base64
 import binascii
 import codecs
+import collections
 import contextlib
 import ctypes
 import functools
@@ -21,7 +24,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Container, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -30,14 +33,19 @@ from typing import NamedTuple
 __version__ = "0.2.0"
 
 USAGE = (
-    "usage: asw [list | auto on|off | tune | doctor | codex [args...] | agy [args...] | --version]"
+    "usage: asw [list | auto on|off | tune | doctor | codex [args...] | agy [args...] | "
+    "copilot [args...] | opencode [args...] | handoff | --version]"
 )
 HELP = (
     f"{USAGE}\n"
     "  list         accounts with their last known quota\n"
     "  auto on|off  pick the account with the most headroom, at launch and after a limit\n"
     "  tune         opt-in: shorter answers, HANDOFF.md, Codex status line, agy default model\n"
-    "  doctor       check the setup and say how to fix what is off"
+    "  doctor       check the setup and say how to fix what is off\n"
+    "  copilot      start Copilot CLI with your arguments; asw keeps no login for it\n"
+    "  opencode     the same for OpenCode\n"
+    "  handoff      write HANDOFF.asw.md from this folder's last Codex or agy session\n"
+    "  codex|agy|copilot|opencode handoff  refresh it and start that CLI on the handoff files"
 )
 AUTH_CLAIM = "https://api.openai.com/auth"
 STORE_KEY = "cli_auth_credentials_store"
@@ -66,6 +74,24 @@ MODEL_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}")
 ANTIGRAVITY_EXIT_WAIT_SECONDS = 10
 SESSION_TAIL_BYTES = 4_000_000
 KEYRING_PREFIX = b"go-keyring-base64:"
+HANDOFF_FILE = "HANDOFF.md"
+HANDOFF_EXTRACT = "HANDOFF.asw.md"
+HANDOFF_MARK = "<!-- written by asw; overwritten without asking. Keep your notes in HANDOFF.md -->"
+HANDOFF_LIMIT = 6000
+# By which files exist: (HANDOFF.md, HANDOFF.asw.md).
+HANDOFF_PROMPTS = {
+    (True, True): "Read HANDOFF.md, then HANDOFF.asw.md (automatic, from the last session). "
+    "Check the files before continuing.",
+    (True, False): "Read HANDOFF.md. Check the files before continuing.",
+    (False, True): "Read HANDOFF.asw.md (automatic, from the last session). "
+    "Check the files before continuing.",
+}
+# Doctor's thresholds; the second is Codex's own default for project instruction files.
+INSTRUCTIONS_WARN_BYTES = 8 * 1024
+CODEX_PROJECT_DOC_BYTES = 32 * 1024
+MCP_WARN_COUNT = 3
+# Copilot CLI uses any of these instead of the account it is signed in to.
+COPILOT_TOKEN_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 
 
 class SwitchError(Exception):
@@ -76,6 +102,8 @@ class Paths(NamedTuple):
     codex_home: Path
     data: Path
     gemini_config: Path
+    copilot_home: Path
+    opencode_config: Path
 
     @property
     def codex_instructions(self) -> Path:
@@ -98,6 +126,18 @@ class Paths(NamedTuple):
     @property
     def agy_tune_dir(self) -> Path:
         return self.gemini_config / "plugins" / "asw-tune"
+
+    @property
+    def agy_tune_file(self) -> Path:
+        return self.agy_tune_dir / "rules" / "AGENTS.md"
+
+    @property
+    def copilot_tune_file(self) -> Path:
+        return self.copilot_home / "instructions" / "asw-tune.instructions.md"
+
+    @property
+    def opencode_instructions(self) -> Path:
+        return self.opencode_config / "AGENTS.md"
 
     @property
     def live_auth(self) -> Path:
@@ -172,8 +212,17 @@ def default_paths() -> Paths:
         raise SwitchError("LOCALAPPDATA is not set")
     home = os.environ.get("CODEX_HOME")
     codex_home = Path(home) if home else Path.home() / ".codex"
-    gemini_config = Path.home() / ".gemini" / "config"
-    return Paths(codex_home.absolute(), Path(local, "CodexSwitcher").absolute(), gemini_config)
+    copilot = os.environ.get("COPILOT_HOME")
+    config = os.environ.get("XDG_CONFIG_HOME")
+    opencode = os.environ.get("OPENCODE_CONFIG_DIR")  # replaces the whole folder, as in OpenCode
+    xdg = Path(config) if config else Path.home() / ".config"
+    return Paths(
+        codex_home.absolute(),
+        Path(local, "CodexSwitcher").absolute(),
+        Path.home() / ".gemini" / "config",
+        (Path(copilot) if copilot else Path.home() / ".copilot").absolute(),
+        (Path(opencode) if opencode else xdg / "opencode").absolute(),
+    )
 
 
 # --- files and permissions ---
@@ -193,18 +242,42 @@ def current_sid() -> str:
 def restrict(path: Path) -> None:
     """Make a file or directory accessible to the current user only."""
     rights = "(OI)(CI)F" if path.is_dir() else "F"
-    result = subprocess.run(
-        [
-            str(SYSTEM32 / "icacls.exe"),
-            str(path),
-            "/inheritance:r",
-            "/grant:r",
-            f"*{current_sid()}:{rights}",
-        ],
-        capture_output=True,
-    )
-    if result.returncode != 0:
-        raise SwitchError(f"icacls could not restrict {path}; aborting")
+    sid = current_sid()
+
+    def icacls(*arguments: str) -> None:
+        result = subprocess.run(
+            [str(SYSTEM32 / "icacls.exe"), str(path), *arguments], capture_output=True
+        )
+        if result.returncode != 0:
+            raise SwitchError(f"icacls could not restrict {path}; aborting")
+
+    icacls("/inheritance:r", "/grant:r", f"*{sid}:{rights}")
+    # Explicit entries (SYSTEM, Administrators) survive that. Removing them only ever narrows
+    # access, unlike /reset, which would re-inherit the parent's entries for a moment.
+    others = sorted(set(acl_trustees(path)) - {sid})
+    if others:
+        icacls("/remove", *[f"*{other}" for other in others])
+
+
+def full_sid(trustee: str) -> str:
+    """Expand an SDDL alias such as SY or LA into its S-1-... form."""
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    sid, string = ctypes.c_void_p(), ctypes.c_void_p()
+    if not advapi.ConvertStringSidToSidW(trustee, ctypes.byref(sid)):
+        return trustee
+    try:
+        if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(string)):
+            return trustee
+        try:
+            return ctypes.wstring_at(string)
+        finally:
+            kernel.LocalFree(string)
+    finally:
+        kernel.LocalFree(sid)
 
 
 def atomic_write(path: Path, data: bytes, *, private: bool) -> None:
@@ -739,6 +812,41 @@ def agy_command() -> list[str]:
     raise SwitchError("Antigravity CLI not found; install it or set AGY_SWITCHER_EXE")
 
 
+def copilot_command() -> list[str]:
+    override = os.environ.get("COPILOT_SWITCHER_EXE")
+    if override:
+        if not override.lower().endswith(".exe"):
+            raise SwitchError("COPILOT_SWITCHER_EXE must be an .exe")
+        return [override]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        script = Path(appdata, "npm", "node_modules", "@github", "copilot", "npm-loader.js")
+        node = find_on_path("node.exe")
+        if node and script.is_file():
+            return [node, str(script)]
+    exe = find_on_path("copilot.exe")
+    if exe:
+        return [exe]
+    raise SwitchError("Copilot CLI not found; install it or set COPILOT_SWITCHER_EXE")
+
+
+def opencode_command() -> list[str]:
+    override = os.environ.get("OPENCODE_SWITCHER_EXE")
+    if override:
+        if not override.lower().endswith(".exe"):
+            raise SwitchError("OPENCODE_SWITCHER_EXE must be an .exe")
+        return [override]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        packaged = Path(appdata, "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe")
+        if packaged.is_file():
+            return [str(packaged)]
+    exe = find_on_path("opencode.exe")
+    if exe:
+        return [exe]
+    raise SwitchError("OpenCode not found; install it or set OPENCODE_SWITCHER_EXE")
+
+
 def run_codex(args: list[str]) -> int:
     return run_and_wait(codex_command() + args)
 
@@ -755,6 +863,480 @@ def run_and_wait(command: list[str]) -> int:
             return process.wait()
         except KeyboardInterrupt:
             continue
+
+
+# --- copilot and opencode ---
+#
+# asw only starts these. It keeps no login for them, so they have no accounts, lock or auto mode.
+
+
+class Guest(NamedTuple):
+    key: str
+    title: str
+    command: Callable[[], list[str]]
+    prompt_flag: str  # starts an interactive session and sends the prompt
+
+
+COPILOT = Guest("copilot", "Copilot", lambda: copilot_command(), "-i")
+OPENCODE = Guest("opencode", "OpenCode", lambda: opencode_command(), "--prompt")
+GUESTS = {guest.key: guest for guest in (COPILOT, OPENCODE)}
+
+
+def age_text(seconds: float) -> str:
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            count = int(seconds // size)
+            return f"{count} {unit}{'' if count == 1 else 's'}"
+    return "less than a minute"
+
+
+def launch_guest(guest: Guest, args: list[str]) -> int:
+    command = guest.command()
+    if args[:1] == ["handoff"]:
+        args = [guest.prompt_flag, handoff_prompt(default_paths()), *args[1:]]
+    return run_and_wait(command + args)
+
+
+# --- handoff ---
+#
+# HANDOFF.asw.md is an extract of a local transcript; no model is called. The transcript
+# formats belong to the agents and can change, so any surprise means no file, never a crash.
+
+
+class Extract:
+    """The parts of one session worth carrying over, collected while streaming it."""
+
+    def __init__(self) -> None:
+        self.goal = ""
+        self.requests: collections.deque[str] = collections.deque(maxlen=3)
+        self.reply = ""
+        self.files: dict[str, None] = {}  # an ordered set
+        self.commands: collections.deque[tuple[str, str]] = collections.deque(maxlen=5)
+        self.from_handoff = False  # the session was started on the handoff files
+
+    def user(self, message: str) -> None:
+        message = message.strip()
+        if message in HANDOFF_PROMPTS.values():
+            self.from_handoff = self.from_handoff or not self.goal
+        elif message and message != RESUME_PROMPT:
+            if self.goal:
+                self.requests.append(message)
+            else:
+                self.goal = message
+
+    def assistant(self, message: str) -> None:
+        self.reply = message.strip() or self.reply
+
+
+def json_lines(path: Path) -> Iterator[dict]:
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue  # such as a line still being written
+            if isinstance(value, dict):
+                yield value
+
+
+def content_text(content: list) -> str:
+    return "\n".join(part["text"] for part in content if "text" in part)
+
+
+def command_text(argv: list[str]) -> str:
+    """The script of a `shell -c script` call; otherwise the whole command."""
+    if len(argv) >= 3 and argv[-2].lower() in ("-c", "-lc", "-command", "/c"):
+        return argv[-1]
+    return " ".join(argv)
+
+
+def read_codex_transcript(path: Path) -> Extract:
+    """Paginated history records items; legacy history records one event per message."""
+    extract = Extract()
+    for event in json_lines(path):
+        try:
+            if event["type"] != "event_msg":
+                continue
+            payload = event["payload"]
+            kind = payload["type"]
+            if kind == "user_message":
+                extract.user(payload["message"])
+            elif kind == "agent_message":
+                extract.assistant(payload["message"])
+            elif kind == "patch_apply_end":
+                extract.files.update(dict.fromkeys(payload["changes"]))
+            elif kind == "item_completed":
+                item = payload["item"]
+                if item["type"] == "UserMessage":
+                    extract.user(content_text(item["content"]))
+                elif item["type"] == "AgentMessage":
+                    extract.assistant(content_text(item["content"]))
+                elif item["type"] == "FileChange":
+                    extract.files.update(dict.fromkeys(item["changes"]))
+                elif item["type"] == "CommandExecution":
+                    code = item.get("exit_code")
+                    result = item.get("status") if code is None else f"exit {code}"
+                    extract.commands.append((command_text(item["command"]), str(result)))
+        except (KeyError, TypeError, AttributeError):
+            continue
+    return extract
+
+
+def read_agy_transcript(path: Path) -> Extract:
+    """What the user asked and what the model answered. Its thinking is never read."""
+    extract = Extract()
+    for step in json_lines(path):
+        content = step.get("content")
+        if not isinstance(content, str):
+            continue
+        if step.get("type") == "USER_INPUT":
+            request = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.DOTALL)
+            if request:
+                extract.user(request[1])
+        elif step.get("type") == "PLANNER_RESPONSE":
+            extract.assistant(content)
+    return extract
+
+
+TRANSCRIPTS = {
+    "codex": ("Codex", read_codex_transcript),
+    "agy": ("Antigravity", read_agy_transcript),
+}
+
+
+class Source(NamedTuple):
+    modified: float
+    agent: str  # a key of TRANSCRIPTS
+    path: Path
+
+
+def this_folder() -> set[str]:
+    return {folder_key(os.getcwd()), folder_key(os.path.realpath(os.getcwd()))}
+
+
+def codex_session_meta(path: Path) -> dict:
+    """The first line of a session file says where it ran and what started it."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            event = json.loads(handle.readline())
+        return event["payload"] if event["type"] == "session_meta" else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def ran_here(meta: dict) -> bool:
+    return isinstance(meta.get("cwd"), str) and folder_key(meta["cwd"]) in this_folder()
+
+
+def is_subagent(meta: dict) -> bool:
+    source = meta.get("source")
+    spawned = isinstance(source, dict) and ("subagent" in source or "internal" in source)
+    return spawned or meta.get("thread_source") not in (None, "user")
+
+
+def codex_sources(paths: Paths, since: float = 0) -> Iterator[Source]:
+    """This folder's own sessions, newest first. Archived ones live in another folder."""
+    files = paths.codex_home.glob("sessions/*/*/*/rollout-*.jsonl")
+    for modified, path in sorted(((f.stat().st_mtime, f) for f in files), reverse=True):
+        if modified < since:
+            return
+        meta = codex_session_meta(path)
+        if ran_here(meta) and not is_subagent(meta):
+            yield Source(modified, "codex", path)
+
+
+def agy_sources(paths: Paths, since: float = 0) -> Iterator[Source]:
+    """The last agy conversation of this folder."""
+    root = paths.gemini_config.parent / "antigravity-cli"
+    last = json.loads(read_optional(root / "cache" / "last_conversations.json") or b"{}")
+    wanted = this_folder()
+    found = []
+    for folder, session in last.items():
+        if folder_key(folder) in wanted and re.fullmatch(r"[A-Za-z0-9_-]+", session):
+            path = root / "brain" / session / ".system_generated" / "logs" / "transcript_full.jsonl"
+            if path.is_file() and path.stat().st_mtime >= since:
+                found.append(Source(path.stat().st_mtime, "agy", path))
+    yield from sorted(found, reverse=True)
+
+
+def latest_sources(paths: Paths) -> list[Source]:
+    """Both agents' sessions for this folder, newest first."""
+    found: list[Source] = []
+    for sources in (codex_sources, agy_sources):
+        try:
+            found += sources(paths)
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            print(f"Warning: could not look for sessions: {type(error).__name__}")
+    return sorted(found, reverse=True)
+
+
+def ended_sources(paths: Paths, agent: str, resume: list[str], started: float) -> Iterable[Source]:
+    """Exactly the session that just ended, never an older one."""
+    if agent == "agy":
+        return agy_sources(paths, started)
+    thread = resume[1]
+    for path in paths.codex_home.glob(f"sessions/*/*/*/rollout-*-{thread}.jsonl"):
+        meta = codex_session_meta(path)
+        if not ran_here(meta):
+            raise SwitchError("the session that just ended did not run in this folder")
+        if is_subagent(meta):
+            return codex_sources(paths, started)
+        return [Source(path.stat().st_mtime, "codex", path)]
+    return []
+
+
+# Over-redacting is the safe side. Every repeat that has something after it is bounded or starts
+# only at a boundary, so a long run in a transcript cannot make this quadratic.
+SECRET_NAMES = (
+    r"(?:password|passwd|passphrase|pwd|[_-]pass(?![a-z])|secret|token|authorization"
+    r"|api[_-]?key|access[_-]?key|account[_-]?key|private[_-]?key)"
+)
+SECRETS = tuple(
+    (re.compile(pattern, flags), replacement)
+    for pattern, replacement, flags in (
+        (
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY.*?"
+            r"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)",
+            "[redacted]",
+            re.DOTALL,
+        ),
+        (r"eyJ[A-Za-z0-9_.-]{10,}", "[redacted]", 0),
+        (r"\b(bearer)[ \t]+\S+", r"\1 [redacted]", re.IGNORECASE),
+        # scheme://user:password@host, then scheme://token@host
+        (r"""(://[^\s/:@"']{0,200}:)\S{1,2000}@""", r"\1[redacted]@", 0),
+        (r"(://)[^\s/@]{1,2000}@", r"\1[redacted]@", 0),
+        (
+            r"(?<![A-Za-z0-9])(?:sk-|sk_live_|sk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_"
+            r"|glpat-|npm_|hf_|gsk_|AKIA|ASIA|AIza|xox[a-z]-|ya29\.)[A-Za-z0-9_.+/=-]{6,}",
+            "[redacted]",
+            0,
+        ),
+        # curl -u user:password
+        (
+            r"""((?<![\w-])(?:-u|--user|--proxy-user)[ \t=]{0,5}["']?[^\s:"']{0,100}:)[^\n]+""",
+            r"\1[redacted]",
+            0,
+        ),
+        # NAME=value, NAME: value and "name": "value", escaped or not: the rest of the line goes,
+        # since a value can hold quotes, commas and semicolons.
+        (
+            rf"({SECRET_NAMES}"
+            r"""[A-Za-z0-9_-]{0,40}(?:\\{0,4}["'])?\]?[ \t]{0,20}(?:=>|:=|[:=])"""
+            r"[ \t]{0,20}(?:\n[ \t]{0,20})?)[^\n]+",
+            r"\1[redacted]",
+            re.IGNORECASE,
+        ),
+        # --token value
+        (
+            rf"((?<![A-Za-z0-9_-])--?[A-Za-z0-9_-]{{0,40}}?{SECRET_NAMES}"
+            r"[A-Za-z0-9_-]{0,40}[ \t]{1,20})[^\n]+",
+            r"\1[redacted]",
+            re.IGNORECASE,
+        ),
+    )
+)
+
+
+def scrub(value: object) -> str:
+    """Printable text with anything that looks like a secret removed. Best effort."""
+    kept = str(value).replace("\t", "  ")
+    clean = "".join(char for char in kept if char == "\n" or char.isprintable()).strip()
+    for pattern, replacement in SECRETS:
+        clean = pattern.sub(replacement, clean)
+    return clean
+
+
+def keep_start(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 4] + " ..."
+
+
+def keep_ends(text: str, limit: int) -> str:
+    half = (limit - 5) // 2
+    return text if len(text) <= limit else f"{text[:half]}\n...\n{text[-half:]}"
+
+
+def quoted(text: str) -> str:
+    """Block quotes keep headings inside a message from looking like the file's own."""
+    return "\n".join(f"> {line}" for line in text.splitlines())
+
+
+def previous_goal(target: Path) -> str:
+    """The goal in the file asw wrote earlier; a session started from it has none of its own."""
+    try:
+        section = target.read_text("utf-8", errors="replace").split("\n## Goal\n\n", 1)[1]
+    except (OSError, IndexError):
+        return ""
+    lines = []
+    for line in section.splitlines():
+        if not line.startswith(">"):
+            break
+        lines.append(line[2:])
+    return "\n".join(lines)
+
+
+def render_handoff(
+    agent: str, when: str, extract: Extract, carried: str, changed: list[str]
+) -> str:
+    """The file's text within HANDOFF_LIMIT. Every field is scrubbed before it is cut."""
+    goal, requests = extract.goal, list(extract.requests)
+    if carried:
+        goal, requests = carried, [*([goal] if goal else []), *requests][-3:]
+    goal = keep_start(scrub(goal), 800)
+    requests = [keep_start(scrub(request), 500) for request in requests]
+    reply = keep_ends(scrub(extract.reply), 1500)
+    files = [keep_start(scrub(name), 200) for name in changed[:20]]
+    commands = [
+        f"- `{keep_start(' '.join(scrub(command).split()), 200)}` ({result})"
+        for command, result in extract.commands
+    ]
+    while True:
+        parts = [
+            HANDOFF_MARK,
+            f"# Handoff from {agent}",
+            f"Session last active {when}. Automatic extract, may be incomplete.",
+        ]
+        if goal:
+            parts += ["## Goal", quoted(goal)]
+        if requests:
+            parts += ["## Later requests", *map(quoted, requests)]
+        if reply:
+            parts += ["## Last reply", quoted(reply)]
+        if files:
+            parts += ["## Changed files", "\n".join(f"- {name}" for name in files)]
+        if commands:
+            parts += ["## Last commands", "\n".join(commands)]
+        document = "\n\n".join(parts) + "\n"
+        if len(document) <= HANDOFF_LIMIT or not (commands or requests):
+            return document[:HANDOFF_LIMIT]
+        if commands:
+            commands = []
+        else:
+            requests = requests[1:]
+
+
+def git_output(folder: Path, *arguments: str) -> str:
+    git = find_on_path("git.exe")
+    if not git:
+        raise SwitchError("git was not found, so the file cannot be kept out of commits")
+    result = subprocess.run(
+        [git, "-C", str(folder), *arguments],
+        capture_output=True,
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise SwitchError(f"`git {arguments[0]}` failed here")
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def keep_out_of_git(folder: Path) -> None:
+    """List the file in the repository's own exclude file; tracked files are never edited."""
+    if git_output(folder, "ls-files", "-z", "--", f":(icase){HANDOFF_EXTRACT}"):
+        raise SwitchError(f"{HANDOFF_EXTRACT} is tracked by git")
+    prefix = git_output(folder, "rev-parse", "--show-prefix").strip("\r\n")
+    pattern = re.sub(r"([*?\[\\])", r"\\\1", prefix)
+    line = f"/{pattern}{HANDOFF_EXTRACT}".encode("utf-8")
+    exclude = folder / git_output(folder, "rev-parse", "--git-path", "info/exclude").strip("\r\n")
+    old = read_optional(exclude) or b""
+    if line not in old.splitlines():
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("ab") as handle:
+            handle.write((b"\n" if old and not old.endswith(b"\n") else b"") + line + b"\n")
+    try:  # a "!" rule in a .gitignore outranks the exclude file, so ask git
+        git_output(folder, "check-ignore", "-q", "--", HANDOFF_EXTRACT)
+    except SwitchError:
+        raise SwitchError(
+            f"git would not ignore {HANDOFF_EXTRACT} here; look for a \"!\" rule in .gitignore"
+        ) from None
+
+
+def git_changed_files(folder: Path) -> list[str]:
+    entries = iter(git_output(folder, "status", "--porcelain", "-z").split("\0"))
+    files = []
+    for entry in entries:
+        if len(entry) > 3:
+            files.append(entry[3:])
+            if "R" in entry[:2] or "C" in entry[:2]:
+                next(entries, None)  # the name it had before
+    return files
+
+
+def written_by_asw(path: Path) -> bool:
+    try:
+        if os.path.islink(path):
+            return False
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.readline().rstrip("\n") == HANDOFF_MARK
+    except OSError:
+        return False
+
+
+def write_handoff(sources: Callable[[], Iterable[Source]]) -> bool | None:
+    """Write HANDOFF.asw.md from the first session with messages.
+
+    True when written, False after a warning, None when there is no session to write from.
+    """
+    try:
+        folder = Path.cwd()
+        target = folder / HANDOFF_EXTRACT
+        if os.path.islink(target) or (target.exists() and not written_by_asw(target)):
+            raise SwitchError(f"{HANDOFF_EXTRACT} is not a file asw wrote; it was left alone")
+        for source in sources():
+            title, read = TRANSCRIPTS[source.agent]
+            extract = read(source.path)
+            if extract.goal or extract.reply:
+                break
+        else:
+            return None
+        in_repo = any((parent / ".git").exists() for parent in (folder, *folder.parents))
+        if in_repo:
+            keep_out_of_git(folder)
+        changed = git_changed_files(folder) if in_repo else []
+        carried = previous_goal(target) if extract.from_handoff else ""
+        document = render_handoff(
+            title,
+            format_time(source.modified),
+            extract,
+            carried,
+            [name for name in changed if name != HANDOFF_EXTRACT] or list(extract.files),
+        )
+        atomic_write(target, document.encode("utf-8", errors="replace"), private=False)
+    except Exception as error:  # an unknown transcript shape must not cost the exit code
+        # Other errors could quote the transcript, so only their type is shown.
+        reason = error if isinstance(error, (SwitchError, OSError)) else type(error).__name__
+        print(f"Warning: no handoff written: {one_line(reason, 200)}")
+        return False
+    print(f"Wrote {HANDOFF_EXTRACT} from the {title} session.")
+    return True
+
+
+def handoff_prompt(paths: Paths) -> str:
+    """Refresh HANDOFF.asw.md if there is a session for it, then name the files that exist."""
+    refreshed = write_handoff(lambda: latest_sources(paths))
+    manual, extract = Path(HANDOFF_FILE), Path(HANDOFF_EXTRACT)
+    has_manual, has_extract = manual.is_file(), written_by_asw(extract)
+    if not (has_manual or has_extract):
+        raise SwitchError(
+            f"no {HANDOFF_FILE} or {HANDOFF_EXTRACT} in {Path.cwd()}; nothing to hand over"
+        )
+    if has_manual:
+        age = age_text(time.time() - manual.stat().st_mtime)
+        print(f"{HANDOFF_FILE} was last changed {age} ago.")
+    if has_extract and not refreshed:
+        age = age_text(time.time() - extract.stat().st_mtime)
+        print(f"Using the old {HANDOFF_EXTRACT}, not refreshed: it was written {age} ago.")
+    return HANDOFF_PROMPTS[has_manual, has_extract]
+
+
+def print_handoff_hints(current: str) -> None:
+    """How to carry on in another installed agent, if there is something to hand it."""
+    if not (Path(HANDOFF_FILE).is_file() or Path(HANDOFF_EXTRACT).is_file()):
+        return
+    others = [("codex", "Codex", codex_command), ("agy", "Antigravity", agy_command)]
+    others += [(guest.key, guest.title, guest.command) for guest in GUESTS.values()]
+    for key, title, command in others:
+        if key != current and installed(command):
+            print(f"Or continue in {title}: asw {key} handoff")
 
 
 # --- codex resume ---
@@ -1624,12 +2206,17 @@ def live_agy_name(paths: Paths, accounts: list[dict[str, str]]) -> str | None:
 
 
 CODEX = Agent(
-    "codex", "Codex", [[], *RESUME_FORMS], load_accounts, live_codex_name, switch_and_launch
+    "codex",
+    "Codex",
+    [[], *RESUME_FORMS, *([prompt] for prompt in HANDOFF_PROMPTS.values())],
+    load_accounts,
+    live_codex_name,
+    switch_and_launch,
 )
 AGY = Agent(
     "agy",
     "Antigravity",
-    [[], ["-c"], ["--continue"]],
+    [[], ["-c"], ["--continue"], *(["-i", prompt] for prompt in HANDOFF_PROMPTS.values())],
     load_agy_accounts,
     live_agy_name,
     switch_and_launch_agy,
@@ -1784,15 +2371,31 @@ def codex_tune_keys(paths: Paths) -> list[str]:
 def apply_codex_tune(paths: Paths, keys: list[str]) -> None:
     """Set the block in the file Codex reads and strip it from the other. Under the Codex lock."""
     active, inactive = paths.codex_instruction_files
+    edit_tune_files(
+        [
+            (active, keys, paths.data / f"{active.name}.bak"),
+            (inactive, [], paths.data / f"{inactive.name}.bak"),
+        ]
+    )
+
+
+def apply_opencode_tune(paths: Paths, keys: list[str]) -> None:
+    # Its own backup name: Codex's file is called AGENTS.md too.
+    backup = paths.data / "opencode-AGENTS.md.bak"
+    edit_tune_files([(paths.opencode_instructions, keys, backup)])
+
+
+def edit_tune_files(edits: list[tuple[Path, list[str], Path]]) -> None:
+    """Set asw's block in each (file, keys, backup). An emptied file is deleted."""
     plans = []
-    # Read and check both files first, so a refusal leaves both untouched.
-    for path, wanted in ((active, keys), (inactive, [])):
+    # Read and check every file first, so a refusal leaves them all untouched.
+    for path, wanted, backup in edits:
         raw, text = read_text_file(path)
         new = edit_tune_block(text, wanted)
         if new != text:
-            plans.append((path, raw, new))
-    for path, raw, new in plans:
-        backup_once(paths.data / f"{path.name}.bak", raw)
+            plans.append((path, raw, new, backup))
+    for path, raw, new, backup in plans:
+        backup_once(backup, raw)
         if not new:
             path.unlink(missing_ok=True)
             continue
@@ -1801,7 +2404,7 @@ def apply_codex_tune(paths: Paths, keys: list[str]) -> None:
 
 
 def agy_tune_keys(paths: Paths) -> list[str]:
-    return tune_keys_in(read_text_file(paths.agy_tune_dir / "rules" / "AGENTS.md")[1])
+    return tune_keys_in(read_text_file(paths.agy_tune_file)[1])
 
 
 def apply_agy_tune(paths: Paths, keys: list[str]) -> None:
@@ -1811,7 +2414,7 @@ def apply_agy_tune(paths: Paths, keys: list[str]) -> None:
         manifest = json.dumps({"name": "asw-tune"}).encode("utf-8")
         atomic_write(folder / "plugin.json", manifest, private=False)
         rules = tune_block(keys).encode("utf-8")
-        atomic_write(folder / "rules" / "AGENTS.md", rules, private=False)
+        atomic_write(paths.agy_tune_file, rules, private=False)
         return
     if not folder.exists():
         return
@@ -1822,6 +2425,50 @@ def apply_agy_tune(paths: Paths, keys: list[str]) -> None:
     if {path for path in folder.rglob("*") if not path.is_dir()} - ours:
         raise SwitchError(f"{folder} holds files asw did not write; not removing it")
     shutil.rmtree(folder)
+
+
+def apply_copilot_tune(paths: Paths, keys: list[str]) -> None:
+    """Write or delete asw's own instruction file. Nothing else in that folder is touched."""
+    if keys:
+        rules = tune_block(keys).encode("utf-8")
+        atomic_write(paths.copilot_tune_file, rules, private=False)
+    else:
+        paths.copilot_tune_file.unlink(missing_ok=True)
+
+
+def tune_codex(paths: Paths, keys: list[str]) -> None:
+    with single_instance(paths, "codex"):
+        ensure_codex_not_running(paths)  # Codex may rewrite its files while it runs
+        apply_codex_tune(paths, keys)
+
+
+def tune_agy(paths: Paths, keys: list[str]) -> None:
+    with single_instance(paths, "agy"):
+        apply_agy_tune(paths, keys)
+
+
+class TuneTarget(NamedTuple):
+    """An agent that can carry the instruction block."""
+
+    title: str
+    command: Callable[[], list[str]]
+    file: Callable[[Paths], Path]
+    apply: Callable[[Paths, list[str]], None]
+
+
+TUNE_TARGETS = (
+    TuneTarget("Codex", lambda: codex_command(), lambda p: p.codex_instructions, tune_codex),
+    TuneTarget("Antigravity", lambda: agy_command(), lambda p: p.agy_tune_file, tune_agy),
+    TuneTarget(
+        "Copilot", lambda: copilot_command(), lambda p: p.copilot_tune_file, apply_copilot_tune
+    ),
+    TuneTarget(
+        "OpenCode",
+        lambda: opencode_command(),
+        lambda p: p.opencode_instructions,
+        apply_opencode_tune,
+    ),
+)
 
 
 def codex_resume_args(paths: Paths, thread: str) -> list[str]:
@@ -1924,43 +2571,71 @@ def confirm() -> bool:
     return input("Apply? [y/N] ").strip().lower() == "y"
 
 
+def tune_state(paths: Paths) -> list[tuple[TuneTarget, list[str]]]:
+    """Each installed agent with the text items it has."""
+    return [
+        (target, tune_keys_in(read_text_file(target.file(paths))[1]))
+        for target in TUNE_TARGETS
+        if installed(target.command)
+    ]
+
+
 def tune_keys(paths: Paths) -> list[str] | None:
-    """Which text items are on, from the first installed agent; None if neither is installed."""
-    if installed(codex_command):
-        return codex_tune_keys(paths)
-    return agy_tune_keys(paths) if installed(agy_command) else None
+    """The text items every installed agent has; None if none is installed."""
+    state = tune_state(paths)
+    if not state:
+        return None
+    return [key for key in TUNE_RULES if all(key in keys for _, keys in state)]
+
+
+def warn_about_claude_fallback(paths: Paths) -> None:
+    """OpenCode reads ~/.claude/CLAUDE.md only while it has no global AGENTS.md of its own."""
+    claude = Path.home() / ".claude" / "CLAUDE.md"
+    if claude.is_file() and not paths.opencode_instructions.exists():
+        print(
+            f"Warning: creating {paths.opencode_instructions} makes OpenCode stop reading "
+            f"{claude}."
+        )
 
 
 def toggle_text_item(paths: Paths, item: str) -> None:
-    current = tune_keys(paths)
-    if current is None:
-        print("Neither Codex nor Antigravity was found; nothing to change.")
+    """Turn one item on or off for every installed agent; their other items stay as they are."""
+    state = {target.title: keys for target, keys in tune_state(paths)}
+    if not state:
+        print("No supported agent was found; nothing to change.")
         return
-    keys = [key for key in TUNE_RULES if (key in current) != (key == item)]
-    targets = []
-    for agent, files in (
-        (CODEX, str(paths.codex_instructions)),
-        (AGY, str(paths.agy_tune_dir / "rules" / "AGENTS.md")),
-    ):
-        if installed(codex_command if agent is CODEX else agy_command):
-            targets.append(agent)
-            print(f"{agent.title}: {files}")
+    turn_on = any(item not in keys for keys in state.values())
+    changes = []
+    for target in TUNE_TARGETS:
+        old = state.get(target.title)
+        if old is None:
+            print(f"{target.title}: not found, skipped.")
+            continue
+        new = [key for key in TUNE_RULES if (turn_on if key == item else key in old)]
+        if new == old:
+            print(f"{target.title}: already on, not changed.")
+            continue
+        changes.append((target, old, new))
+        print(f"{target.title}: {target.file(paths)}")
+        if target.title == "Codex":
             other = paths.codex_instruction_files[1]
-            if agent is CODEX and tune_keys_in(read_text_file(other)[1]):
-                print(f"{agent.title}: {other} (an asw block there is removed too)")
-        else:
-            print(f"{agent.title}: not found, skipped.")
-    print("\nThis block will be written:" if keys else "\nThis block will be removed:")
-    print(tune_block(keys or current))
+            if tune_keys_in(read_text_file(other)[1]):
+                print(f"{target.title}: {other} (an asw block there is removed too)")
+        if target.title == "OpenCode" and new:
+            warn_about_claude_fallback(paths)
+    # Agents can carry different items, so there can be more than one block to show.
+    previews: dict[tuple[str, str], list[str]] = {}
+    for target, old, new in changes:
+        action = "written" if new else "removed"
+        previews.setdefault((action, tune_block(new or old)), []).append(target.title)
+    for (action, block), titles in previews.items():
+        owners = f" for {', '.join(titles)}" if len(previews) > 1 else ""
+        print(f"\nThis block will be {action}{owners}:")
+        print(block)
     if not confirm():
         return
-    if CODEX in targets:
-        with single_instance(paths, "codex"):
-            ensure_codex_not_running(paths)  # Codex may rewrite its files while it runs
-            apply_codex_tune(paths, keys)
-    if AGY in targets:
-        with single_instance(paths, "agy"):
-            apply_agy_tune(paths, keys)
+    for target, _, new in changes:
+        target.apply(paths, new)
     mark_tuned(paths)
     print("Done.")
 
@@ -2072,7 +2747,7 @@ def tool_version(command: list[str]) -> str | None:
     return one_line(text.strip().splitlines()[0], 40) if text and text.strip() else None
 
 
-def acl_is_private(path: Path) -> bool:
+def acl_trustees(path: Path) -> list[str]:
     with tempfile.TemporaryDirectory() as folder:
         dump = Path(folder, "acl.txt")
         result = subprocess.run(
@@ -2082,7 +2757,11 @@ def acl_is_private(path: Path) -> bool:
             raise SwitchError("icacls could not read the permissions")
         sddl = dump.read_text(encoding="utf-16-le")
     trustees = re.findall(r"\([^;]*;[^;]*;[^;]*;[^;]*;[^;]*;([^)]+)\)", sddl)
-    return set(trustees) == {current_sid()}
+    return [full_sid(trustee) for trustee in trustees]
+
+
+def acl_is_private(path: Path) -> bool:
+    return set(acl_trustees(path)) == {current_sid()}
 
 
 def check_python(paths: Paths) -> tuple[str, str]:
@@ -2134,6 +2813,109 @@ def check_agy(paths: Paths) -> tuple[str, str]:
     return "ok", f"agy {version}; model {saved} is offered"
 
 
+def check_copilot(paths: Paths) -> tuple[str, str]:
+    if not installed(copilot_command):
+        return "ok", "Copilot not installed (optional)"
+    version = tool_version(copilot_command()) or "version unknown"
+    # Names only: the values are tokens.
+    names = [name for name in COPILOT_TOKEN_VARS if os.environ.get(name)]
+    if names:
+        return "warn", (
+            f"Copilot {version}: {', '.join(names)} set, so Copilot uses that token instead of "
+            "your login. Fix: unset it if that is not what you want"
+        )
+    return "ok", f"Copilot {version}"
+
+
+def check_opencode(paths: Paths) -> tuple[str, str]:
+    if not installed(opencode_command):
+        return "ok", "OpenCode not installed (optional)"
+    version = tool_version(opencode_command()) or "version unknown"
+    if re.search(r"(?<![\d.])1\.\d+\.\d+", version):
+        return "warn", (
+            f"OpenCode {version}: asw targets OpenCode 2. "
+            "Fix: upgrade it (npm package @opencode/cli)"
+        )
+    return "ok", f"OpenCode {version}"
+
+
+def codex_instruction_chain(folder: Path, config: dict) -> list[Path]:
+    """The project files Codex loads in this folder: one per folder from the root down."""
+    markers = config.get("project_root_markers", [".git"])
+    root = next(
+        (
+            parent
+            for parent in (folder, *folder.parents)
+            if any((parent / str(marker)).exists() for marker in markers)
+        ),
+        folder,
+    )
+    folders = [folder]
+    while folders[-1] != root:
+        folders.append(folders[-1].parent)
+    names = ["AGENTS.override.md", "AGENTS.md", *config.get("project_doc_fallback_filenames", [])]
+    found = []
+    for parent in reversed(folders):
+        found += [parent / name for name in names if (parent / name).is_file()][:1]
+    return found
+
+
+def check_instructions(paths: Paths) -> tuple[str, str]:
+    config = read_config(paths)[2]
+    limit = config.get("project_doc_max_bytes", CODEX_PROJECT_DOC_BYTES)
+    user = [paths.codex_instructions] if paths.codex_instructions.is_file() else []
+    project = codex_instruction_chain(Path.cwd(), config)
+    sizes = {path: path.stat().st_size for path in user + project}
+    total = sum(sizes.values())
+    text = f"instructions Codex loads here: {total:,} bytes (about {total // 4:,} tokens)"
+    if sizes:
+        listed = (f"{one_line(path, 200)} {size:,}" for path, size in sizes.items())
+        text += ": " + ", ".join(listed)
+    if sum(sizes[path] for path in project) > limit:
+        return "warn", (
+            f"{text}. The project files are over project_doc_max_bytes ({limit:,}), so Codex "
+            "cuts them off. Fix: shorten them"
+        )
+    if total > INSTRUCTIONS_WARN_BYTES:
+        return "warn", f"{text}. Every session pays for them. Fix: shorten them"
+    return "ok", text
+
+
+def codex_mcp_servers(paths: Paths) -> list[str]:
+    servers = read_config(paths)[2].get("mcp_servers", {})
+    return [name for name, server in servers.items() if server.get("enabled", True)]
+
+
+def agy_mcp_servers(paths: Paths) -> list[str]:
+    raw = read_optional(paths.gemini_config / "mcp_config.json") or b""
+    text = raw.decode("utf-8-sig")
+    servers = json.loads(text).get("mcpServers", {}) if text.strip() else {}
+    return [
+        name
+        for name, server in servers.items()
+        if not server.get("disabled") and server.get("enabled", True)
+    ]
+
+
+def check_mcp(paths: Paths) -> tuple[str, str]:
+    """Names and counts only: commands, URLs, variables and headers can hold secrets."""
+    parts, status = [], "ok"
+    for agent, servers in (("Codex", codex_mcp_servers), ("agy", agy_mcp_servers)):
+        try:
+            names = servers(paths)
+        except (SwitchError, OSError, ValueError, TypeError, AttributeError):
+            parts.append(f"{agent} could not read")
+            status = "warn"
+            continue
+        listed = f" ({', '.join(one_line(name, 40) for name in names)})" if names else ""
+        parts.append(f"{agent} {len(names)}{listed}")
+        if len(names) > MCP_WARN_COUNT:
+            status = "warn"
+    advice = ". Fix: disable the ones you do not use" if status == "warn" else ""
+    note = "; servers added by plugins are not counted"
+    return status, f"MCP servers enabled: {', '.join(parts)}{note}{advice}"
+
+
 def check_data(paths: Paths) -> tuple[str, str]:
     if not paths.data.is_dir():
         return "warn", f"{paths.data} is missing. Fix: run `asw list`, it creates it"
@@ -2181,14 +2963,20 @@ def check_running(paths: Paths) -> tuple[str, str]:
 
 def check_tune(paths: Paths) -> tuple[str, str]:
     try:
-        keys = tune_keys(paths)
+        everywhere = tune_keys(paths)
+        state = tune_state(paths)
         status = None
         if installed(codex_command):
             _, text, doc = read_config(paths)
             status = status_line_state(text, doc)
     except (SwitchError, OSError) as error:
         return "warn", f"tune: {error}"
-    parts = [", ".join(keys) if keys else "no instruction block"]
+    items = []
+    for key in TUNE_RULES:
+        owners = [target.title for target, keys in state if key in keys]
+        if owners:
+            items.append(key if key in everywhere else f"{key} ({', '.join(owners)} only)")
+    parts = [", ".join(items) if items else "no instruction block"]
     parts.append(f"status line {status}" if status else "status line n/a")
     parts.append(f"agy model {agy_model(paths) or 'not set'}")
     return "ok", "tune: " + "; ".join(parts)
@@ -2198,6 +2986,10 @@ DOCTOR_CHECKS = (
     check_python,
     check_codex,
     check_agy,
+    check_copilot,
+    check_opencode,
+    check_instructions,
+    check_mcp,
     check_data,
     check_spares,
     check_running,
@@ -2210,7 +3002,8 @@ def doctor(paths: Paths, checks: tuple = DOCTOR_CHECKS) -> int:
     for check in checks:
         try:
             status, text = check(paths)
-        except (SwitchError, OSError) as error:  # one broken check must not end the report
+        # One broken check, such as a config value of the wrong type, must not end the report.
+        except (SwitchError, OSError, TypeError, ValueError, AttributeError) as error:
             status, text = "warn", f"{check.__name__.removeprefix('check_')}: {error}"
         print(f"{status:<4} {text}")
     return 0
@@ -2258,6 +3051,7 @@ def run_session(paths: Paths, agent: Agent, name: str, args: list[str]) -> int:
     auto = auto_enabled(paths) and args in agent.plain_forms
     tried: set[str | None] = set()
     while True:
+        started = time.time() - 2  # file times can lag the clock
         session = agent.launch(paths, name, args)
         tried |= {name, session.owner}
         reading = session.reading
@@ -2265,12 +3059,24 @@ def run_session(paths: Paths, agent: Agent, name: str, args: list[str]) -> int:
             return session.code
         who = session.owner or name
         hit = f"{who} hit {limit_text(reading, time.time())}"
-        if not auto:
-            print(f"{hit}. Continue elsewhere: asw {agent.key} {' '.join(session.resume[:2])}")
+        hint = f"{hit}. Continue elsewhere: asw {agent.key} {' '.join(session.resume[:2])}"
+        try:
+            other, _ = pick_by_headroom(paths, agent, skip=tried)
+        except (SwitchError, OSError) as error:  # the session is over: keep its exit code
+            print(f"Warning: could not check the other accounts: {one_line(error, 200)}")
+            print(hint)
+            print_handoff_hints(agent.key)
             return session.code
-        other, _ = pick_by_headroom(paths, agent, skip=tried)
-        if other is None:
+        if not auto:
+            print(hint)
+        elif other is None:
             print(f"{hit}. No other account has headroom.")
+        if other is None:  # this agent is used up: leave something for another one
+            find = functools.partial(ended_sources, paths, agent.key, session.resume, started)
+            if write_handoff(find) is None:
+                print("Warning: no handoff written: the session that just ended has no messages.")
+        if other is None or not auto:
+            print_handoff_hints(agent.key)
             return session.code
         print(f"{who} hit its limit. Switching to {other} and resuming.")
         name, args = other, session.resume
@@ -2396,24 +3202,29 @@ def main_menu(paths: Paths) -> int:
     while True:
         auto = auto_enabled(paths)
         toggle = f"Auto account: {'on' if auto else 'off'}"
-        options = ["Codex", "Antigravity", "Manage accounts", toggle, "Tune", "Exit"]
+        options = ["Codex", "Antigravity", "Copilot", "OpenCode"]
+        options += ["Manage accounts", toggle, "Tune", "Exit"]
         choice = choose("CODING AGENT SWITCHER", options)
         if choice in (0, 1):
             code = (codex_menu if choice == 0 else agy_menu)(paths, [])
             if code is not None:
                 return code
-        elif choice == 2:
-            manage_accounts(paths)
-        elif choice == 3:
-            save_setting(paths, "auto", not auto)
+        elif choice in (2, 3):
+            return launch_guest((COPILOT, OPENCODE)[choice - 2], [])
         elif choice == 4:
-            tune_menu(paths)
+            manage_accounts(paths)
         elif choice == 5:
+            save_setting(paths, "auto", not auto)
+        elif choice == 6:
+            tune_menu(paths)
+        elif choice == 7:
             return 0
 
 
 def refusal_reason(agent: str | None, args: list[str]) -> str | None:
     """Why these arguments must not be forwarded to the agent, or None if they may."""
+    if agent not in ("codex", "agy"):
+        return None  # asw keeps no login for the others, so it has none to protect
     lowered = [arg.lower() for arg in args]
     if agent == "agy":
         lowered = [arg.removeprefix("/") for arg in lowered]  # /logout is a slash command
@@ -2434,8 +3245,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"asw {__version__}")
         return 0
     known = (
-        command in (None, "codex", "agy")
-        or (command in ("list", "tune", "doctor") and not args)
+        command in (None, "codex", "agy", *GUESTS)
+        or (command in ("list", "tune", "doctor", "handoff") and not args)
         or (command == "auto" and args in (["on"], ["off"]))
     )
     if not known:
@@ -2446,7 +3257,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {reason}", file=sys.stderr)
         return 2
     try:
+        if command in GUESTS:  # before anything that creates or locks asw's folder
+            return launch_guest(GUESTS[command], args)
         paths = default_paths()
+        if command == "handoff":
+            written = write_handoff(lambda: latest_sources(paths))
+            if written is None:
+                print("No Codex or agy session with messages for this folder; nothing written.")
+            return 0 if written else 1
         if command != "doctor":  # doctor reports the folder as it is, it does not fix it
             prepare_data_dir(paths)
         if command is None:
@@ -2463,6 +3281,9 @@ def main(argv: list[str] | None = None) -> int:
             save_setting(paths, "auto", args == ["on"])
             print(f"Auto account: {args[0]}")
             return 0
+        if args[:1] == ["handoff"]:
+            prompt = handoff_prompt(paths)
+            args = [*([prompt] if command == "codex" else ["-i", prompt]), *args[1:]]
         code = (codex_menu if command == "codex" else agy_menu)(paths, args)
         return 0 if code is None else code
     except (SwitchError, OSError) as error:
