@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="338" viewBox="0 0 460 338" role="img" aria-label="1. Type asw" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="13">
+  <title>1. Type asw</title>
+  <rect x="1" y="1" width="458" height="336" rx="8" fill="#15181E"/>
+  <path d="M1 30V9a8 8 0 0 1 8-8h442a8 8 0 0 1 8 8v21z" fill="#232730"/>
+  <rect x="1" y="1" width="458" height="336" rx="8" fill="none" stroke="#5B616E" stroke-width="1.5"/>
+  <text x="14" y="20" fill="#F4F2EC" font-weight="bold">1. Type asw</text>
+  <text x="14" y="54" xml:space="preserve" fill="#F4F2EC">  ########</text>
+  <text x="14" y="73" xml:space="preserve" fill="#F4F2EC">  ###  /     <tspan font-weight="bold">asw</tspan></text>
+  <text x="14" y="92" xml:space="preserve" fill="#FF5A1F">    /  ###   <tspan fill="#9AA0AA">same sessions, another account</tspan></text>
+  <text x="14" y="111" xml:space="preserve" fill="#FF5A1F">  ########</text>
+  <text x="14" y="149" xml:space="preserve" fill="#F4F2EC">CODING AGENT SWITCHER</text>
+  <text x="14" y="168" xml:space="preserve" fill="#FF5A1F" font-weight="bold">&gt; 1. Codex<tspan fill="#9AA0AA" font-weight="normal">              pick an account, then start</tspan></text>
+  <text x="14" y="187" xml:space="preserve" fill="#F4F2EC">  2. Antigravity        <tspan fill="#9AA0AA">pick an account, then start</tspan></text>
+  <text x="14" y="206" xml:space="preserve" fill="#F4F2EC">  3. Copilot            <tspan fill="#9AA0AA">pick an account, then start</tspan></text>
+  <text x="14" y="225" xml:space="preserve" fill="#F4F2EC">  4. OpenCode           <tspan fill="#9AA0AA">start it</tspan></text>
+  <text x="14" y="244" xml:space="preserve" fill="#F4F2EC">  5. Manage accounts    <tspan fill="#9AA0AA">remove logins, add Copilot</tspan></text>
+  <text x="14" y="263" xml:space="preserve" fill="#F4F2EC">  6. Auto account: off  <tspan fill="#9AA0AA">use the account with most quota</tspan></text>
+  <text x="14" y="282" xml:space="preserve" fill="#F4F2EC">  7. Tune               <tspan fill="#9AA0AA">shorter answers, notes, model</tspan></text>
+  <text x="14" y="301" xml:space="preserve" fill="#F4F2EC">  8. Exit</text>
+  <text x="14" y="320" xml:space="preserve" fill="#9AA0AA">Up/Down or number, Enter: choose, Esc: exit</text>
+</svg>

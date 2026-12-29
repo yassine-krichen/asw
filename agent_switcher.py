@@ -1,6 +1,7 @@
 """Switch accounts for Codex CLI and Antigravity CLI. Windows only, stdlib only.
 
-Copilot CLI and OpenCode are only started and tuned: asw keeps no login for them.
+Copilot CLI and OpenCode are only started and tuned: asw keeps no login for them. For Copilot the
+menu can also pick which of its signed-in accounts it starts with.
 
 No error message or log line here may include the content of an auth file, a config file
 or a credential.
@@ -24,11 +25,11 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
 
 __version__ = "0.2.0"
 
@@ -42,7 +43,8 @@ HELP = (
     "  auto on|off  pick the account with the most headroom, at launch and after a limit\n"
     "  tune         opt-in: shorter answers, HANDOFF.md, Codex status line, agy default model\n"
     "  doctor       check the setup and say how to fix what is off\n"
-    "  copilot      start Copilot CLI with your arguments; asw keeps no login for it\n"
+    "  copilot      start Copilot CLI with your arguments; asw keeps no login for it, but\n"
+    "               the menu can pick among the accounts it is signed in to\n"
     "  opencode     the same for OpenCode\n"
     "  handoff      write HANDOFF.asw.md from this folder's last Codex or agy session\n"
     "  codex|agy|copilot|opencode handoff  refresh it and start that CLI on the handoff files"
@@ -134,6 +136,10 @@ class Paths(NamedTuple):
     @property
     def copilot_tune_file(self) -> Path:
         return self.copilot_home / "instructions" / "asw-tune.instructions.md"
+
+    @property
+    def copilot_config(self) -> Path:
+        return self.copilot_home / "config.json"
 
     @property
     def opencode_instructions(self) -> Path:
@@ -330,7 +336,7 @@ def remove_stale_temp_files(paths: Paths) -> None:
 def single_instance(paths: Paths, agent: str) -> Iterator[None]:
     """Hold an OS lock so only one switcher touches this agent's logins at a time.
 
-    agent is "codex" or "agy". The lock is freed if the process dies.
+    agent is "codex", "agy" or "copilot". The lock is freed if the process dies.
     """
     handle = os.open(paths.data / f"lock-{agent}", os.O_RDWR | os.O_CREAT)
     try:
@@ -867,7 +873,7 @@ def run_and_wait(command: list[str]) -> int:
 
 # --- copilot and opencode ---
 #
-# asw only starts these. It keeps no login for them, so they have no accounts, lock or auto mode.
+# asw only starts these. It keeps no login for them, so they have no saved accounts or auto mode.
 
 
 class Guest(NamedTuple):
@@ -895,6 +901,116 @@ def launch_guest(guest: Guest, args: list[str]) -> int:
     if args[:1] == ["handoff"]:
         args = [guest.prompt_flag, handoff_prompt(default_paths()), *args[1:]]
     return run_and_wait(command + args)
+
+
+# --- copilot accounts ---
+#
+# Copilot keeps its tokens in the OS keychain and lists who is signed in in config.json. asw only
+# changes which of them is marked as last used, when the user picks one; it never rotates.
+
+
+class CopilotAccount(NamedTuple):
+    host: str
+    login: str
+    active: bool
+
+
+def read_copilot_config(paths: Paths) -> tuple[bytes, str, dict] | None:
+    """The file's bytes, its leading // lines and the JSON after them; None if unusable."""
+    try:
+        raw = read_optional(paths.copilot_config) or b""
+        lines = raw.decode("utf-8-sig").splitlines(keepends=True)
+        start = 0
+        while start < len(lines) and lines[start].lstrip().startswith("//"):
+            start += 1
+        doc = json.loads("".join(lines[start:]))
+    except (OSError, ValueError):
+        return None
+    return (raw, "".join(lines[:start]), doc) if isinstance(doc, dict) else None
+
+
+def copilot_accounts(paths: Paths) -> list[CopilotAccount]:
+    """The accounts Copilot is signed in to; none if its file is missing or has another shape."""
+    found = read_copilot_config(paths)
+    users = found[2].get("loggedInUsers") if found else None
+    if not isinstance(users, list):
+        return []
+    last = found[2].get("lastLoggedInUser")
+    active = (last.get("host"), last.get("login")) if isinstance(last, dict) else None
+    return [
+        CopilotAccount(user["host"], user["login"], (user["host"], user["login"]) == active)
+        for user in users
+        # A derived entry comes from somewhere else, such as another tool's login.
+        if isinstance(user, dict)
+        and "derivedFrom" not in user
+        and all(isinstance(user.get(key), str) and user[key] for key in ("host", "login"))
+    ]
+
+
+def copilot_label(account: CopilotAccount) -> str:
+    parts = [one_line(account.login, 60)]
+    if account.host.removeprefix("https://").rstrip("/") != "github.com":
+        parts.append(one_line(account.host, 60))
+    if account.active:
+        parts.append("(active)")
+    return "  ".join(parts)
+
+
+def refuse_copilot_token_variables() -> None:
+    names = [name for name in COPILOT_TOKEN_VARS if os.environ.get(name)]  # never the values
+    if names:
+        raise SwitchError(
+            f"{', '.join(names)} set, so Copilot uses that token and not a picked account. "
+            "Unset it, or run `asw copilot` to start Copilot as it is."
+        )
+
+
+def has_token_key(value: object) -> bool:
+    if isinstance(value, dict):
+        return any("token" in key.lower() or has_token_key(item) for key, item in value.items())
+    return isinstance(value, list) and any(has_token_key(item) for item in value)
+
+
+def use_copilot_account(paths: Paths, account: CopilotAccount) -> None:
+    """Make Copilot start with this account. Only lastLoggedInUser changes."""
+    config = paths.copilot_config
+    with single_instance(paths, "copilot"):
+        found = read_copilot_config(paths)
+        if not found:
+            raise SwitchError(f"{config} could not be read; nothing changed")
+        raw, comments, doc = found
+        wanted = {"host": account.host, "login": account.login}
+        last = doc.get("lastLoggedInUser")
+        if isinstance(last, dict) and {key: last.get(key) for key in wanted} == wanted:
+            return
+        if config.is_symlink():
+            raise SwitchError(f"{config} is a link; asw does not rewrite it")
+        # Without a keychain Copilot keeps tokens in this file, which asw must not rewrite.
+        if has_token_key(doc):
+            raise SwitchError(
+                f"{config} holds a token, so asw will not rewrite it. "
+                "Switch with /user switch inside Copilot."
+            )
+        doc["lastLoggedInUser"] = wanted
+        newline = "\r\n" if b"\r\n" in raw else "\n"
+        body = json.dumps(doc, indent=2, ensure_ascii=False).replace("\n", newline)
+        if raw.endswith(b"\n"):
+            body += newline
+        bom = codecs.BOM_UTF8 if raw.startswith(codecs.BOM_UTF8) else b""
+        try:
+            data = bom + (comments + body).encode("utf-8")
+        except UnicodeEncodeError:
+            raise SwitchError(f"{config} has text asw cannot write back; nothing changed") from None
+        if read_optional(config) != raw:
+            raise SwitchError(f"{config} changed while asw was editing it; nothing written")
+        atomic_write(config, data, private=False)
+
+
+def add_copilot_account() -> None:
+    print("Tip: for a second account, open the login link in a private browser window.")
+    code = run_and_wait(copilot_command() + ["login"])
+    if code:
+        print(f"`copilot login` exited with code {code}.")
 
 
 # --- handoff ---
@@ -2692,6 +2808,8 @@ def choose_agy_model(paths: Paths) -> None:
     if models is None:
         print(f"{note[:1].upper()}{note[1:]}; nothing changed.")
         return
+    if console:
+        console.unread = False  # the progress line is not worth a key press
     options = [f"{slug}  {name}" for slug, name in models]
     choice = choose("ANTIGRAVITY MODEL", options + ["Not set (agy's own default)", "Back"])
     if choice is None or choice == len(options) + 1:
@@ -2707,6 +2825,7 @@ def choose_agy_model(paths: Paths) -> None:
 
 
 def tune_menu(paths: Paths) -> None:
+    choice = None
     while True:
         keys = tune_keys(paths) or []
         status = "Codex not found"
@@ -2722,6 +2841,14 @@ def tune_menu(paths: Paths) -> None:
                 f"Antigravity model: {agy_model(paths) or 'not set'}",
                 "Token report",
                 "Back",
+            ],
+            choice or 0,
+            details=[
+                "shorter replies, keeps project notes",
+                "drop filler words",
+                "show model, context and limits",
+                "default model for asw agy",
+                "tokens per request, recent sessions",
             ],
         )
         if choice is None:
@@ -3012,8 +3139,257 @@ def doctor(paths: Paths, checks: tuple = DOCTOR_CHECKS) -> int:
 # --- menus ---
 
 
-def choose(title: str, options: list[str]) -> int | None:
-    """Print a numbered menu and return the chosen index, or None if invalid."""
+# On a real console menus are drawn with ANSI escapes and read key by key. Anywhere else (pipes,
+# tests, CI) they are numbered lines answered through input().
+
+ANSI_MODE = 0x0001 | 0x0004  # processed output, virtual terminal processing
+HOME = "\x1b[H"
+CLEAR = "\x1b[2J" + HOME  # the visible screen only: scrollback is the user's
+HIDE_CURSOR, SHOW_CURSOR = "\x1b[?25l", "\x1b[?25h"
+ORANGE, BOLD, DIM = "38;2;255;90;31", "1", "90"
+HEADER_WIDTH = 43  # the header is not cut into rows, so it must fit
+
+
+@functools.cache
+def console_api() -> ctypes.WinDLL:
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    api.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    return api
+
+
+def console_mode(stream: TextIO) -> tuple[int, int] | None:
+    """Handle and mode of a stream on a real console, else None. isatty() is also true for NUL."""
+    try:
+        handle = msvcrt.get_osfhandle(stream.fileno())
+    except (AttributeError, OSError, ValueError):
+        return None
+    mode = wintypes.DWORD()
+    if not console_api().GetConsoleMode(handle, ctypes.byref(mode)):
+        return None
+    return handle, mode.value
+
+
+def set_console_mode(handle: int, mode: int) -> bool:
+    return bool(console_api().SetConsoleMode(handle, mode))
+
+
+def read_key() -> str:
+    """One key press: "up", "down", "enter", "esc", a character, or "" for other special keys."""
+    key = msvcrt.getwch()
+    # "\xe0" is also the letter à (AZERTY): a special key has its second character waiting.
+    if key == "\x00" or (key == "\xe0" and msvcrt.kbhit()):
+        return {"H": "up", "P": "down"}.get(msvcrt.getwch(), "")
+    if key == "\x03":  # getwch gets Ctrl+C and Ctrl+Z as characters; keep what input() does
+        raise KeyboardInterrupt
+    if key == "\x1a":
+        raise EOFError
+    return {"\r": "enter", "\x1b": "esc"}.get(key, key)
+
+
+class Console:
+    """Draws the menus on a real console."""
+
+    def __init__(self, out: TextIO, handle: int, mode: int, clears: bool) -> None:
+        self.out, self.handle, self.mode, self.clears = out, handle, mode, clears
+        self.colour = not os.environ.get("NO_COLOR")
+        self.unread = False  # something was printed since the last menu
+        self.size: os.terminal_size | None = None  # the window the last menu was drawn in
+
+    def write(self, text: str) -> None:
+        """Write with ANSI on, then put the console back as the agents expect to find it."""
+        set_console_mode(self.handle, self.mode | ANSI_MODE)
+        try:
+            self.out.write(text)
+            self.out.flush()
+        finally:
+            set_console_mode(self.handle, self.mode)
+
+    def paint(self, text: str, code: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if self.colour and text and code else text
+
+    def wrap(self, parts: list[tuple[str, str]], width: int) -> list[str]:
+        """Paint (text, colour) parts as rows no wider than the window, so rows can be counted."""
+        rows, used = [""], 0
+        for text, code in parts:
+            while text:
+                if used == width:
+                    rows.append("")
+                    used = 0
+                piece, text = text[: width - used], text[width - used :]
+                rows[-1] += self.paint(piece, code)
+                used += len(piece)
+        return rows
+
+    def header(self) -> list[str]:
+        """The "Half Turn" mark: two identical halves, one turned 180 degrees."""
+        return [
+            "",
+            "  ########",
+            f"  ###  /     {self.paint('asw', BOLD)}",
+            f"  {self.paint('  /  ###', ORANGE)}   "
+            f"{self.paint('same sessions, another account', DIM)}",
+            f"  {self.paint('########', ORANGE)}",
+            "",
+        ]
+
+    def frame(
+        self,
+        title: str,
+        options: list[str],
+        details: Sequence[str],
+        note: str,
+        selected: int,
+        top: int,
+    ) -> tuple[list[str], int]:
+        """The menu's rows, fitted to the window, and the first option row among them."""
+        size = shutil.get_terminal_size()
+        width, room = max(1, size.columns - 1), size.lines - 1  # the cursor takes the last line
+        column = max((len(option) for option, detail in zip(options, details) if detail), default=0)
+        blocks = []
+        for index, option in enumerate(options):
+            number = f"{index + 1}. "
+            if index == selected:
+                parts = [(f"> {number}{option}", f"{BOLD};{ORANGE}")]
+            else:
+                head, gap, tail = option.partition("  ")
+                parts = [(f"  {number}{head}{gap}", ""), (tail, DIM)]
+            if index < len(details) and details[index]:
+                parts.append((" " * (column - len(option) + 2) + details[index], DIM))
+            blocks.append(self.wrap(parts, width))
+        body = [row for block in blocks for row in block]
+        head = [*self.header(), *self.wrap([(title, "")], width)]
+        notes = self.wrap([(note, DIM)], width) if note else []
+        hint = f"Up/Down or number, Enter: choose, Esc: {options[-1].lower()}"
+        foot = [*notes, *self.wrap([(hint, DIM)], width)]
+        if len(head) + len(body) + len(foot) <= room and width >= HEADER_WIDTH:
+            return [*head, *body, *foot], 0
+        head = self.wrap([(title, "")], width)  # a short or narrow window: no mark
+        if len(head) + len(body) + len(foot) <= room:
+            return [*head, *body, *foot], 0
+        # Still too tall: scroll the options, keeping the selected one in view.
+        foot = [*notes, *self.wrap([(f"{selected + 1}/{len(options)}  {hint}", DIM)], width)]
+        space = max(1, room - len(head) - len(foot))
+        first = sum(len(block) for block in blocks[:selected])
+        top = max(top, first + len(blocks[selected]) - space)
+        top = max(0, min(top, first, len(body) - space))
+        return [*head, *body[top : top + space], *foot], top
+
+    def pause(self) -> None:
+        self.write(self.paint("\nPress any key to continue...", DIM))
+        while msvcrt.kbhit():  # keys typed while something else ran must not skip the pause
+            msvcrt.getwch()
+        read_key()
+
+    def choose(
+        self,
+        title: str,
+        options: list[str],
+        start: int,
+        details: Sequence[str] = (),
+        note: str = "",
+    ) -> int:
+        """Arrows or a number move, Enter picks, Esc picks the last option (Back or Exit)."""
+        if self.clears and self.unread:
+            self.pause()
+            self.size = None  # clear below, so what was read stays in the scrollback
+        selected, typed, top = start, "", 0
+        painted: list[str] = []  # this menu's rows as they are on screen
+        home = HOME if self.clears else ""
+        try:
+            while True:
+                size = shutil.get_terminal_size()
+                # A clear only for the first menu, after a pause and on resize: it flickers.
+                if self.clears and size != self.size:
+                    painted, home = [], CLEAR
+                self.size = size
+                rows, top = self.frame(title, options, details, note, selected, top)
+                move = f"\x1b[{len(painted)}F" if painted else home
+                changed = "".join(
+                    "\n" if painted[index : index + 1] == [row] else f"{row}\x1b[K\n"
+                    for index, row in enumerate(rows)
+                )
+                self.write(f"{HIDE_CURSOR}{move}{changed}\x1b[J")  # one write: no half frames
+                painted = rows
+                key = read_key()
+                if key == "esc":
+                    selected = len(options) - 1
+                if key in ("enter", "esc"):
+                    self.unread = False
+                    return selected
+                if key in ("up", "down"):
+                    selected = (selected + (1 if key == "down" else -1)) % len(options)
+                    typed = ""
+                elif key.isdecimal():
+                    # A number only moves, so "3, Enter" works as it did with input().
+                    typed = typed + key if 1 <= int(typed + key) <= len(options) else key
+                    if 1 <= int(typed) <= len(options):
+                        selected = int(typed) - 1
+                    else:
+                        typed = ""
+        finally:
+            self.write(SHOW_CURSOR)
+
+
+class Watched:
+    """A stream that tells the console it has printed something the next menu must not clear."""
+
+    def __init__(self, stream: TextIO, owner: Console) -> None:
+        self.stream, self.owner = stream, owner
+
+    def write(self, text: str) -> int:
+        self.owner.unread = True
+        return self.stream.write(text)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.stream, name)
+
+
+console: Console | None = None  # set while menus run on a real console
+
+
+def open_console(clears: bool) -> Console | None:
+    """The console to draw menus on; None unless stdin and stdout are both a real one."""
+    if console_mode(sys.stdin) is None:
+        return None
+    found = console_mode(sys.stdout)
+    if found is None:
+        return None
+    handle, mode = found
+    if not set_console_mode(handle, mode | ANSI_MODE):  # too old for ANSI
+        return None
+    set_console_mode(handle, mode)
+    return Console(sys.stdout, handle, mode, clears)
+
+
+@contextlib.contextmanager
+def console_menus(clears: bool) -> Iterator[None]:
+    """Use the console for the menus inside; clears=True lets each menu replace the last."""
+    global console
+    streams = sys.stdout, sys.stderr
+    console = open_console(clears)
+    if console and clears:
+        sys.stdout, sys.stderr = (Watched(stream, console) for stream in streams)
+    try:
+        yield
+    finally:
+        sys.stdout, sys.stderr = streams
+        console = None
+
+
+def choose(
+    title: str,
+    options: list[str],
+    start: int = 0,
+    details: Sequence[str] = (),
+    note: str = "",
+) -> int | None:
+    """Show a menu and return the chosen index, or None if the typed answer is invalid.
+
+    details (grey, beside each option) and note (grey, under them) show on a console only.
+    """
+    if console:
+        return console.choose(title, options, start, details, note)
     print(f"\n{title}")
     for number, option in enumerate(options, 1):
         print(f"{number}. {option}")
@@ -3091,7 +3467,9 @@ def agent_menu(
         return run_session(paths, agent, name, args)
 
     def label(name: str) -> str:
-        return f"{name}  {quota_text(load_usage(paths, agent.key).get(name), time.time())}"
+        quota = quota_text(load_usage(paths, agent.key).get(name), time.time())
+        active = name == agent.live_name(paths, agent.load(paths))
+        return f"{name}  {quota}{'  (active)' if active else ''}"
 
     if auto_enabled(paths):
         name, note = pick_by_headroom(paths, agent)
@@ -3118,6 +3496,26 @@ def agy_menu(paths: Paths, args: list[str]) -> int | None:
         return agent_menu(paths, AGY, args, lambda: add_agy_account(paths))
 
 
+def copilot_menu(paths: Paths) -> int | None:
+    """Start Copilot on the account the user picks; None means Back."""
+    copilot_command()  # fail before anything is changed if Copilot cannot be found
+    while True:
+        accounts = copilot_accounts(paths)
+        if not accounts:
+            return launch_guest(COPILOT, [])
+        labels = [copilot_label(account) for account in accounts]
+        choice = choose("COPILOT", labels + ["Add account", "Back"])
+        if choice is None:
+            continue
+        if choice > len(accounts):
+            return None
+        refuse_copilot_token_variables()
+        if choice < len(accounts):
+            use_copilot_account(paths, accounts[choice])
+            return launch_guest(COPILOT, [])
+        add_copilot_account()
+
+
 def remove_codex_account(paths: Paths, account: dict[str, str]) -> bool:
     with single_instance(paths, "codex"):
         accounts = load_accounts(paths)  # again: it may have changed since it was listed
@@ -3140,6 +3538,9 @@ def remove_agy_account(paths: Paths, account: dict[str, str]) -> bool:
     return True
 
 
+COPILOT_REMOVAL = "To remove a Copilot account, run /logout inside Copilot."
+
+
 def manage_accounts(paths: Paths) -> None:
     while True:
         codex, agy = load_accounts(paths), load_agy_accounts(paths)
@@ -3153,11 +3554,26 @@ def manage_accounts(paths: Paths) -> None:
             f"{agent}: {account['name']}  {account['email']}{'  (active)' if is_active else ''}"
             for agent, account, is_active in entries
         ]
-        choice = choose("ACCOUNTS (pick one to remove)", labels + ["Back"])
+        copilot = copilot_accounts(paths)
+        labels += [f"Copilot: {copilot_label(account)}" for account in copilot]
+        add = ["Add Copilot account"] if installed(copilot_command) else []
+        choice = choose(
+            "ACCOUNTS (pick a Codex or Antigravity one to remove)",
+            labels + add + ["Back"],
+            details=[""] * len(labels) + ["runs copilot login" for _ in add],
+            note=COPILOT_REMOVAL if copilot or add else "",
+        )
         if choice is None:
             continue
-        if choice == len(entries):
+        if choice == len(labels) + len(add):
             return
+        if choice >= len(entries):
+            if choice >= len(labels):
+                refuse_copilot_token_variables()
+                add_copilot_account()
+            elif not console:  # on a console the line is already under the menu
+                print(COPILOT_REMOVAL)
+            continue
         agent, account, _ = entries[choice]
         name = account["name"]
         answer = input(
@@ -3199,18 +3615,32 @@ def list_accounts(paths: Paths) -> None:
 
 
 def main_menu(paths: Paths) -> int:
+    choice = None
     while True:
         auto = auto_enabled(paths)
         toggle = f"Auto account: {'on' if auto else 'off'}"
         options = ["Codex", "Antigravity", "Copilot", "OpenCode"]
         options += ["Manage accounts", toggle, "Tune", "Exit"]
-        choice = choose("CODING AGENT SWITCHER", options)
+        details = [
+            "pick an account, then start",
+            "pick an account, then start",
+            "pick an account, then start",
+            "start it",
+            "remove logins, add Copilot",
+            "use the account with most quota",
+            "shorter answers, notes, model",
+        ]
+        choice = choose("CODING AGENT SWITCHER", options, choice or 0, details)
         if choice in (0, 1):
             code = (codex_menu if choice == 0 else agy_menu)(paths, [])
             if code is not None:
                 return code
-        elif choice in (2, 3):
-            return launch_guest((COPILOT, OPENCODE)[choice - 2], [])
+        elif choice == 2:
+            code = copilot_menu(paths)
+            if code is not None:
+                return code
+        elif choice == 3:
+            return launch_guest(OPENCODE, [])
         elif choice == 4:
             manage_accounts(paths)
         elif choice == 5:
@@ -3268,12 +3698,14 @@ def main(argv: list[str] | None = None) -> int:
         if command != "doctor":  # doctor reports the folder as it is, it does not fix it
             prepare_data_dir(paths)
         if command is None:
-            return main_menu(paths)
+            with console_menus(clears=True):
+                return main_menu(paths)
         if command == "list":
             list_accounts(paths)
             return 0
         if command == "tune":
-            tune_menu(paths)
+            with console_menus(clears=True):
+                tune_menu(paths)
             return 0
         if command == "doctor":
             return doctor(paths)
@@ -3284,7 +3716,8 @@ def main(argv: list[str] | None = None) -> int:
         if args[:1] == ["handoff"]:
             prompt = handoff_prompt(paths)
             args = [*([prompt] if command == "codex" else ["-i", prompt]), *args[1:]]
-        code = (codex_menu if command == "codex" else agy_menu)(paths, args)
+        with console_menus(clears=False):  # this forwards to a CLI: never clear its terminal
+            code = (codex_menu if command == "codex" else agy_menu)(paths, args)
         return 0 if code is None else code
     except (SwitchError, OSError) as error:
         print(f"Error: {error}", file=sys.stderr)

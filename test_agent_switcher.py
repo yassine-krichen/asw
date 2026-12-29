@@ -566,8 +566,8 @@ class CliTests(Base):
     def test_removing_an_account_leaves_codex_data_alone(self):
         alice = self.register("a", "alice")
         self.set_live(alice)
-        # Manage accounts, pick it, confirm, Back, Exit
-        self.answers("5", "1", "y", "1", "8")
+        # Manage accounts, pick it, confirm, Back (after "Add Copilot account"), Exit
+        self.answers("5", "1", "y", "2", "8")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -1355,7 +1355,7 @@ class AgyCliTests(AgyBase):
         codex = self.register("c", "carol")
         self.set_live_agy(self.register_agy("g", "alice"))
         # Manage accounts, remove the Antigravity entry, Back, Exit
-        self.answers("5", "2", "y", "2", "8")
+        self.answers("5", "2", "y", "3", "8")
 
         self.assertEqual(switcher.main([]), 0)
 
@@ -3870,6 +3870,470 @@ class ScriptEntryPoint(unittest.TestCase):
             [sys.executable, str(script), "nonsense"], capture_output=True, text=True, timeout=60
         )
         self.assertEqual(done.returncode, 2)
+
+
+class ConsoleTests(Base):
+    UP, DOWN = ("\xe0", "H"), ("\xe0", "P")
+
+    def keys(self, *keys):
+        """Script getwch; a tuple is one special key that arrives as two characters."""
+        chars = [char for key in keys for char in ((key,) if isinstance(key, str) else key)]
+        queue, last = list(chars), [""]
+
+        def getwch() -> str:
+            last[0] = queue.pop(0)
+            if isinstance(last[0], BaseException):
+                raise last[0]
+            return last[0]
+
+        def kbhit() -> bool:  # only a special key has its second character already waiting
+            return last[0] == "\xe0" and queue[:1] in (["H"], ["P"])
+
+        self.patch(mock.patch.object(switcher.msvcrt, "kbhit", side_effect=kbhit))
+        return self.patch(mock.patch.object(switcher.msvcrt, "getwch", side_effect=getwch))
+
+    def real_console(self) -> None:
+        """Pretend stdin and stdout are a console; what would be drawn lands in self.output."""
+        self.patch(mock.patch.object(switcher, "console_mode", return_value=(1, 3)))
+        self.modes = self.patch(mock.patch.object(switcher, "set_console_mode", return_value=True))
+        os.environ.pop("NO_COLOR", None)
+        size = os.terminal_size((80, 30))
+        self.patch(mock.patch.object(switcher.shutil, "get_terminal_size", return_value=size))
+
+    def console(self, clears: bool = False) -> switcher.Console:
+        self.real_console()
+        return switcher.Console(self.output, 1, 3, clears)
+
+    def pick(self, count: int, *keys, start: int = 0) -> int:
+        self.keys(*keys)
+        options = [f"item{number}" for number in range(1, count)] + ["Back"]
+        return self.console().choose("T", options, start)
+
+    def test_keys_are_named(self):
+        self.keys(self.UP, self.DOWN, ("\x00", "K"), "\r", "\x1b", "7")
+        names = [switcher.read_key() for _ in range(6)]
+        self.assertEqual(names, ["up", "down", "", "enter", "esc", "7"])
+
+    def test_ctrl_c_and_ctrl_z_raise_as_they_did_with_input(self):
+        self.keys("\x03", "\x1a")
+        with self.assertRaises(KeyboardInterrupt):
+            switcher.read_key()
+        with self.assertRaises(EOFError):
+            switcher.read_key()
+
+    def test_arrows_move_and_wrap_and_enter_picks(self):
+        self.assertEqual(self.pick(4, "\r"), 0)
+        self.assertEqual(self.pick(4, self.DOWN, self.DOWN, "\r"), 2)
+        self.assertEqual(self.pick(4, self.UP, "\r"), 3)
+        self.assertEqual(self.pick(4, self.DOWN, "\r", start=3), 0)
+
+    def test_a_number_moves_and_enter_picks_it(self):
+        self.assertEqual(self.pick(4, "3", "\r"), 2)
+        self.assertEqual(self.pick(4, "3", "2", "\r"), 1)
+        self.assertEqual(self.pick(4, "9", "0", "x", "\r"), 0)
+        self.assertEqual(self.pick(12, "1", "2", "\r"), 11)
+
+    def test_esc_picks_the_last_option(self):
+        self.assertEqual(self.pick(4, "\x1b"), 3)
+
+    def test_colour_is_left_out_with_no_color(self):
+        self.pick(2, "\r")
+        self.assertIn(f"\x1b[{switcher.ORANGE}m", self.output.getvalue())
+        self.output.seek(0)
+        self.output.truncate()
+        os.environ["NO_COLOR"] = "1"
+        console = switcher.Console(self.output, 1, 3, False)
+        self.keys("\r")
+        console.choose("T", ["a  detail", "Back"], 0)
+        self.assertNotRegex(self.output.getvalue(), r"\x1b\[[0-9;]*m")
+        self.assertIn("> 1. a  detail", self.output.getvalue())
+
+    def test_each_write_puts_the_console_mode_back(self):
+        self.pick(2, "\r")
+        self.assertEqual(self.modes.call_args_list[0], mock.call(1, 3 | switcher.ANSI_MODE))
+        self.assertEqual(self.modes.call_args_list[-1], mock.call(1, 3))
+
+    def test_unread_text_waits_for_a_key_before_the_screen_is_cleared(self):
+        console = self.console(clears=True)
+        ask = self.keys("\r", "x", "\r")
+        console.choose("T", ["Back"], 0)
+        self.assertNotIn("Press any key", self.output.getvalue())
+        switcher.Watched(self.output, console).write("Warning: read me\n")
+        console.choose("T", ["Back"], 0)
+        text = self.output.getvalue()
+        self.assertLess(text.index("read me"), text.index("Press any key"))
+        self.assertLess(text.index("Press any key"), text.rindex(switcher.CLEAR))
+        self.assertEqual(ask.call_count, 3)
+
+    def test_the_main_menu_clears_and_stops_watching_afterwards(self):
+        self.real_console()
+        self.keys("\x1b")
+        ask = self.answers()
+        stdout, stderr = sys.stdout, sys.stderr
+        self.assertEqual(switcher.main([]), 0)
+        self.assertIn(switcher.CLEAR, self.output.getvalue())
+        self.assertEqual((sys.stdout, sys.stderr, switcher.console), (stdout, stderr, None))
+        ask.assert_not_called()
+
+    def test_ctrl_c_in_a_menu_still_exits_130(self):
+        self.real_console()
+        self.keys("\x03")
+        self.assertEqual(switcher.main([]), 130)
+        self.assertIsNone(switcher.console)
+
+    def test_commands_that_forward_or_report_never_clear(self):
+        self.real_console()
+        self.register("a", "alice")
+        self.keys("\x1b")
+        for argv in (["codex"], ["list"], ["auto", "off"]):
+            self.assertEqual(switcher.main(argv), 0)
+        self.assertIn("CODEX", self.output.getvalue())
+        self.assertNotIn(switcher.CLEAR, self.output.getvalue())
+
+    def test_the_active_account_is_marked(self):
+        self.set_live(self.register("a", "alice"))
+        self.register("b", "bob")
+        self.answers("4")  # Back
+        self.assertEqual(switcher.main(["codex"]), 0)
+        self.assertIn("1. a  no reading yet  (active)\n2. b  no reading yet\n", self.output.getvalue())
+
+    def test_pipes_and_nul_are_not_a_console(self):
+        self.assertIsNone(switcher.console_mode(io.StringIO()))
+        with open(os.devnull) as nul:
+            self.assertIsNone(switcher.console_mode(nul))
+        self.assertIsNone(switcher.open_console(True))
+
+    def test_without_a_console_menus_are_answered_through_input(self):
+        ask = self.answers("8")
+        key = self.keys()
+        self.assertEqual(switcher.main([]), 0)
+        ask.assert_called_once_with("> ")
+        key.assert_not_called()
+        self.assertNotIn("\x1b", self.output.getvalue())
+
+
+class CopilotAccountTests(FolderBase):
+    HEADER = "// User settings belong in settings.json.\n// Managed automatically.\n"
+    HUB = "https://github.com"
+    GHE = "https://ghe.example.test"
+
+    def doc(self, active: str = "one", **extra) -> dict:
+        hosts = {"one": self.HUB, "two": self.GHE}
+        return {
+            "firstLaunchAt": "2026-01-01",
+            "lastLoggedInUser": {"host": hosts[active], "login": active},
+            "loggedInUsers": [
+                {"host": self.HUB, "login": "one", "kind": "oauth"},
+                {"host": self.GHE, "login": "two", "kind": "oauth"},
+                {"host": self.HUB, "login": "borrowed", "kind": "x", "derivedFrom": "gh"},
+            ],
+            "note": "// not a comment, é",
+            **extra,
+        }
+
+    def config(self, doc: dict, newline: str = "\n") -> bytes:
+        text = self.HEADER + json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+        return text.replace("\n", newline).encode("utf-8")
+
+    def write(self, data: bytes) -> None:
+        self.paths.copilot_home.mkdir(exist_ok=True)
+        self.paths.copilot_config.write_bytes(data)
+
+    def read(self) -> bytes:
+        return self.paths.copilot_config.read_bytes()
+
+    def two(self) -> switcher.CopilotAccount:
+        return switcher.copilot_accounts(self.paths)[1]
+
+    def test_accounts_are_listed_without_derived_or_malformed_entries(self):
+        doc = self.doc()
+        doc["loggedInUsers"] += ["text", {"host": self.HUB}, {"host": self.HUB, "login": 5}]
+        self.write(self.config(doc))
+        accounts = switcher.copilot_accounts(self.paths)
+        self.assertEqual(
+            [switcher.copilot_label(a) for a in accounts],
+            ["one  (active)", f"two  {self.GHE}"],
+        )
+
+    def test_a_missing_or_unreadable_file_just_starts_copilot(self):
+        for data in (None, b"", b"not json", b"[1]", b'{"loggedInUsers": {}}', b"\xff\xfe"):
+            with self.subTest(data):
+                self.launched.clear()
+                if data is not None:
+                    self.write(data)
+                self.answers("3")
+                self.assertEqual(switcher.main([]), 0)
+                self.assertEqual(self.launched, [[sys.executable]])
+
+    def test_picking_changes_only_the_last_user_and_starts_copilot(self):
+        for newline in ("\n", "\r\n"):
+            with self.subTest(repr(newline)):
+                self.launched.clear()
+                self.write(self.config(self.doc(), newline))
+                self.answers("3", "2")
+                self.assertEqual(switcher.main([]), 0)
+                self.assertEqual(self.read(), self.config(self.doc("two"), newline))
+                self.assertEqual(self.launched, [[sys.executable]])
+
+    def test_a_byte_order_mark_is_kept(self):
+        self.write(b"\xef\xbb\xbf" + self.config(self.doc()))
+        switcher.use_copilot_account(self.paths, self.two())
+        self.assertEqual(self.read(), b"\xef\xbb\xbf" + self.config(self.doc("two")))
+
+    def test_picking_the_active_account_writes_nothing(self):
+        data = self.config(self.doc(copilotTokens={}))
+        self.write(data)
+        write = self.patch(mock.patch.object(switcher, "atomic_write"))
+        self.answers("3", "1")
+        self.assertEqual(switcher.main([]), 0)
+        write.assert_not_called()
+        self.assertEqual(self.launched, [[sys.executable]])
+
+    def test_a_file_holding_a_token_is_not_rewritten(self):
+        data = self.config(self.doc(copilotTokens={"x": "DUMMY-TOKEN"}))
+        self.write(data)
+        self.answers("3", "2")
+        self.assertEqual(switcher.main([]), 1)
+        self.assertEqual((self.read(), self.launched), (data, []))
+        self.assertIn("/user switch", self.output.getvalue())
+        self.assertNotIn("DUMMY-TOKEN", self.output.getvalue())
+
+    def test_a_link_is_not_rewritten(self):
+        data = self.config(self.doc())
+        self.write(data)
+        account = self.two()
+        with mock.patch.object(Path, "is_symlink", return_value=True):
+            with self.assertRaisesRegex(switcher.SwitchError, "is a link"):
+                switcher.use_copilot_account(self.paths, account)
+        self.assertEqual(self.read(), data)
+
+    def test_a_file_that_changed_meanwhile_is_left_alone(self):
+        data = self.config(self.doc())
+        self.write(data)
+        account = self.two()
+        write = self.patch(mock.patch.object(switcher, "atomic_write"))
+        with mock.patch.object(switcher, "read_optional", side_effect=[data, data + b" "]):
+            with self.assertRaisesRegex(switcher.SwitchError, "changed while"):
+                switcher.use_copilot_account(self.paths, account)
+        write.assert_not_called()
+
+    def test_the_write_is_locked(self):
+        data = self.config(self.doc())
+        self.write(data)
+        with switcher.single_instance(self.paths, "copilot"):
+            with self.assertRaisesRegex(switcher.SwitchError, "running for copilot"):
+                switcher.use_copilot_account(self.paths, self.two())
+        self.assertEqual(self.read(), data)
+
+    def test_a_token_variable_refuses_picking_and_adding(self):
+        data = self.config(self.doc())
+        self.write(data)
+        for name, answer in zip(switcher.COPILOT_TOKEN_VARS, ("2", "3", "1")):
+            with self.subTest(name), mock.patch.dict(os.environ, {name: "DUMMY-TOKEN"}):
+                self.answers("3", answer)
+                self.assertEqual(switcher.main([]), 1)
+                self.assertIn(name, self.output.getvalue())
+        self.assertEqual((self.read(), self.launched), (data, []))
+        self.assertNotIn("DUMMY-TOKEN", self.output.getvalue())
+
+    def test_add_account_runs_copilot_login_and_reloads(self):
+        self.write(self.config(self.doc()))
+
+        def run(command):
+            self.launched.append(command)
+            doc = self.doc()
+            doc["loggedInUsers"].append({"host": self.HUB, "login": "three", "kind": "oauth"})
+            self.write(self.config(doc))
+            return 0
+
+        self.patch(mock.patch.object(switcher, "run_and_wait", side_effect=run))
+        self.answers("3", "3", "5", "8")  # Copilot, Add account, Back, Exit
+
+        self.assertEqual(switcher.main([]), 0)
+
+        self.assertEqual(self.launched, [[sys.executable, "login"]])
+        self.assertIn("3. three\n4. Add account", self.output.getvalue())
+
+    def test_the_command_line_never_shows_the_picker(self):
+        data = self.config(self.doc())
+        self.write(data)
+        ask = self.answers()
+        self.assertEqual(switcher.main(["copilot"]), 0)
+        self.assertEqual(switcher.main(["copilot", "--x"]), 0)
+        ask.assert_not_called()
+        self.assertEqual(self.launched, [[sys.executable], [sys.executable, "--x"]])
+        self.assertEqual(self.read(), data)
+
+
+class RedrawTests(Base):
+    UP, DOWN = ConsoleTests.UP, ConsoleTests.DOWN
+    keys, real_console, console = ConsoleTests.keys, ConsoleTests.real_console, ConsoleTests.console
+
+    def window(self, columns: int = 80, lines: int = 30) -> mock.Mock:
+        size = os.terminal_size((columns, lines))
+        return self.patch(mock.patch.object(switcher.shutil, "get_terminal_size", return_value=size))
+
+    def writes(self, console: switcher.Console) -> list[str]:
+        written: list[str] = []
+        self.patch(mock.patch.object(console, "write", side_effect=written.append))
+        return written
+
+    def plain(self, text: str) -> str:
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+    def test_a_key_press_is_one_write_that_repaints_only_what_changed(self):
+        console = self.console(clears=True)
+        written = self.writes(console)
+        self.keys(self.DOWN, "\r")
+
+        console.choose("T", ["first", "second", "third", "Back"], 0)
+
+        frame, repaint, shown = written
+        self.assertIn(switcher.CLEAR, frame)
+        self.assertIn(switcher.HIDE_CURSOR, frame)
+        self.assertEqual(shown, switcher.SHOW_CURSOR)
+        self.assertNotIn(switcher.CLEAR, repaint)
+        self.assertNotIn(switcher.HOME, repaint)
+        rows = frame.count("\n")
+        self.assertIn(f"\x1b[{rows}F", repaint)
+        self.assertEqual(repaint.count("\n"), rows)
+        self.assertIn("> 2. second", self.plain(repaint))
+        self.assertIn("1. first", self.plain(repaint))
+        for unchanged in ("third", "Back", "Esc: back", "########"):
+            self.assertNotIn(unchanged, repaint)
+
+    def test_the_screen_is_cleared_only_at_first_after_a_pause_and_on_resize(self):
+        console = self.console(clears=True)
+        size = self.window()
+        written = self.writes(console)
+        self.keys("\r", "\r", "x", "\r", "\r")
+
+        def opening() -> str:
+            written.clear()
+            console.choose("T", ["Back"], 0)
+            return "".join(written)
+
+        self.assertIn(switcher.CLEAR, opening())
+        second = opening()
+        self.assertNotIn(switcher.CLEAR, second)
+        self.assertIn(switcher.HOME, second)
+        console.unread = True
+        self.assertIn(switcher.CLEAR, opening())
+        size.return_value = os.terminal_size((60, 20))
+        self.assertIn(switcher.CLEAR, opening())
+
+    def test_the_cursor_comes_back_however_the_menu_ends(self):
+        console = self.console()
+        for key, error in (("\x03", KeyboardInterrupt), ("\x1a", EOFError), ((OSError(),), OSError)):
+            with self.subTest(error.__name__):
+                written = self.writes(console)
+                self.keys(key)
+                with self.assertRaises(error):
+                    console.choose("T", ["Back"], 0)
+                self.assertEqual(written[-1], switcher.SHOW_CURSOR)
+
+    def test_a_short_window_drops_the_mark_then_scrolls(self):
+        console = self.console()
+        self.window(80, 8)
+        options = [f"account{number:02}" for number in range(20)] + ["Back"]
+        top = 0
+        for selected in (0, 4, 12, 20, 19, 3, 0):
+            with self.subTest(selected):
+                rows, top = console.frame("T", options, (), "", selected, top)
+                text = self.plain("\n".join(rows))
+                self.assertEqual(len(rows), 7)
+                self.assertIn(f"> {selected + 1}. {options[selected]}", text)
+                self.assertIn(f"{selected + 1}/21", text)
+                self.assertNotIn("########", text)
+        rows, _ = console.frame("T", ["a", "Back"], (), "", 0, 0)
+        self.assertNotIn("########", self.plain("\n".join(rows)))
+        self.window(80, 30)
+        rows, _ = console.frame("T", ["a", "Back"], (), "", 0, 0)
+        self.assertIn("########", self.plain("\n".join(rows)))
+
+    def test_long_lines_are_cut_into_counted_rows_without_losing_text(self):
+        console = self.console()
+        self.window(30, 40)
+        label = "main  " + "quota " * 12 + "(active)"
+
+        rows, _ = console.frame("T", [label, "Back"], (), "", 1, 0)
+
+        self.assertTrue(all(len(self.plain(row)) <= 29 for row in rows), rows)
+        self.assertIn(f"  1. {label}", "".join(self.plain(row) for row in rows))
+
+    def test_menus_describe_their_items_within_80_columns(self):
+        self.real_console()
+        self.keys("7", "\r", "\x1b", "\x1b")  # Tune, Back, Exit
+
+        self.assertEqual(switcher.main([]), 0)
+
+        text = self.plain(self.output.getvalue())
+        for said in ("use the account with most quota", "shorter answers, notes, model",
+                     "drop filler words", "tokens per request, recent sessions"):
+            self.assertIn(said, text)
+        self.assertTrue(all(len(line) <= 79 for line in text.splitlines()), text)
+
+    def test_descriptions_are_grey_and_plain_with_no_color(self):
+        console = self.console()
+        rows, _ = console.frame("T", ["one", "Back"], ["what it does"], "a note", 0, 0)
+        grey = f"\x1b[{switcher.DIM}m"
+        self.assertIn(f"{grey}  what it does", "\n".join(rows))
+        self.assertIn(f"{grey}a note", "\n".join(rows))
+        console.colour = False
+        rows, _ = console.frame("T", ["one", "Back"], ["what it does"], "a note", 0, 0)
+        self.assertIn("> 1. one  what it does", rows)
+        self.assertNotIn("\x1b", "".join(rows))
+
+    def test_without_a_console_there_are_no_descriptions(self):
+        self.answers("7", "6", "8")  # Tune, Back, Exit
+        self.assertEqual(switcher.main([]), 0)
+        for said in ("use the account with most quota", "drop filler words"):
+            self.assertNotIn(said, self.output.getvalue())
+
+
+class ManageCopilotTests(FolderBase):
+    write, config, doc = (
+        CopilotAccountTests.write,
+        CopilotAccountTests.config,
+        CopilotAccountTests.doc,
+    )
+    HEADER, HUB, GHE = CopilotAccountTests.HEADER, CopilotAccountTests.HUB, CopilotAccountTests.GHE
+
+    def test_copilot_accounts_are_listed_and_never_removed(self):
+        self.write(self.config(self.doc()))
+        data = self.paths.copilot_config.read_bytes()
+        self.answers("5", "1", "4", "8")  # Manage, pick an account, Back, Exit
+
+        self.assertEqual(switcher.main([]), 0)
+
+        text = self.output.getvalue()
+        self.assertIn(
+            f"1. Copilot: one  (active)\n2. Copilot: two  {self.GHE}\n"
+            "3. Add Copilot account\n4. Back\n",
+            text,
+        )
+        self.assertIn(switcher.COPILOT_REMOVAL, text)
+        self.assertEqual(self.paths.copilot_config.read_bytes(), data)
+        self.assertEqual(self.launched, [])
+
+    def test_add_is_offered_with_no_accounts(self):
+        self.answers("5", "1", "2", "8")  # Manage, Add, Back, Exit
+        self.assertEqual(switcher.main([]), 0)
+        self.assertEqual(self.launched, [[sys.executable, "login"]])
+
+    def test_add_is_not_offered_without_copilot(self):
+        self.patch(mock.patch.object(switcher, "installed", return_value=False))
+        self.answers("5", "1", "8")  # Manage, Back, Exit
+        self.assertEqual(switcher.main([]), 0)
+        self.assertNotIn("Add Copilot account", self.output.getvalue())
+
+    def test_a_token_variable_refuses_adding(self):
+        self.answers("5", "1")
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "DUMMY-TOKEN"}):
+            self.assertEqual(switcher.main([]), 1)
+        self.assertEqual(self.launched, [])
+        self.assertIn("GH_TOKEN", self.output.getvalue())
+        self.assertNotIn("DUMMY-TOKEN", self.output.getvalue())
 
 
 if __name__ == "__main__":

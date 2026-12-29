@@ -6,14 +6,15 @@
   <text x="14" y="20" fill="#F4F2EC" font-weight="bold">2. Run it, pick another account</text>
   <text x="14" y="54" xml:space="preserve" fill="#F4F2EC" font-weight="bold"><tspan fill="#FF5A1F">&gt; </tspan>asw codex resume</text>
   <text x="14" y="73" xml:space="preserve" fill="#F4F2EC" font-weight="bold"><tspan fill="#FF5A1F"></tspan>0199c2f4-7d1e-7a30-9b52-3e8f1a6c4d20</text>
-  <text x="14" y="111" xml:space="preserve" fill="#F4F2EC">CODEX</text>
-  <text x="14" y="130" xml:space="preserve" fill="#F4F2EC">1. personal  7d 70% (resets</text>
-  <text x="14" y="149" xml:space="preserve" fill="#F4F2EC">2027-01-02 18:30)</text>
-  <text x="14" y="168" xml:space="preserve" fill="#F4F2EC">2. work  7d 100% (resets</text>
-  <text x="14" y="187" xml:space="preserve" fill="#F4F2EC">2027-01-04 09:12)</text>
-  <text x="14" y="206" xml:space="preserve" fill="#F4F2EC">3. Add account</text>
-  <text x="14" y="225" xml:space="preserve" fill="#F4F2EC">4. Back</text>
-  <text x="14" y="244" xml:space="preserve" fill="#F4F2EC" font-weight="bold"><tspan fill="#FF5A1F">&gt; </tspan>1</text>
-  <text x="14" y="263" xml:space="preserve" fill="#F4F2EC">Stopping the Codex background daemon</text>
-  <text x="14" y="282" xml:space="preserve" fill="#F4F2EC">(codex app-server daemon stop).</text>
+  <text x="14" y="101" xml:space="preserve" fill="#F4F2EC">CODEX</text>
+  <text x="14" y="120" xml:space="preserve" fill="#FF5A1F" font-weight="bold">&gt; 1. personal  7d 70% (resets</text>
+  <text x="14" y="139" xml:space="preserve" fill="#FF5A1F" font-weight="bold">  2027-01-02 18:30)</text>
+  <text x="14" y="158" xml:space="preserve" fill="#F4F2EC">  2. work  <tspan fill="#9AA0AA">7d 100% (resets</tspan></text>
+  <text x="14" y="177" xml:space="preserve" fill="#F4F2EC">  <tspan fill="#9AA0AA">2027-01-04 09:12)  (active)</tspan></text>
+  <text x="14" y="196" xml:space="preserve" fill="#F4F2EC">  3. Add account</text>
+  <text x="14" y="215" xml:space="preserve" fill="#F4F2EC">  4. Back</text>
+  <text x="14" y="234" xml:space="preserve" fill="#F4F2EC"><tspan fill="#9AA0AA">Up/Down or number, Enter: choose,</tspan></text>
+  <text x="14" y="253" xml:space="preserve" fill="#F4F2EC"><tspan fill="#9AA0AA">Esc: back</tspan></text>
+  <text x="14" y="272" xml:space="preserve" fill="#F4F2EC">Stopping the Codex background daemon</text>
+  <text x="14" y="291" xml:space="preserve" fill="#F4F2EC">(codex app-server daemon stop).</text>
 </svg>

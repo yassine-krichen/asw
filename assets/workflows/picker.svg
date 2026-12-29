@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="338" viewBox="0 0 460 338" role="img" aria-label="2. Pick an account" font-family="ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', Menlo, monospace" font-size="13">
+  <title>2. Pick an account</title>
+  <rect x="1" y="1" width="458" height="336" rx="8" fill="#15181E"/>
+  <path d="M1 30V9a8 8 0 0 1 8-8h442a8 8 0 0 1 8 8v21z" fill="#232730"/>
+  <rect x="1" y="1" width="458" height="336" rx="8" fill="none" stroke="#5B616E" stroke-width="1.5"/>
+  <text x="14" y="20" fill="#F4F2EC" font-weight="bold">2. Pick an account</text>
+  <text x="14" y="54" xml:space="preserve" fill="#F4F2EC">  ########</text>
+  <text x="14" y="73" xml:space="preserve" fill="#F4F2EC">  ###  /     <tspan font-weight="bold">asw</tspan></text>
+  <text x="14" y="92" xml:space="preserve" fill="#FF5A1F">    /  ###   <tspan fill="#9AA0AA">same sessions, another account</tspan></text>
+  <text x="14" y="111" xml:space="preserve" fill="#FF5A1F">  ########</text>
+  <text x="14" y="149" xml:space="preserve" fill="#F4F2EC">CODEX</text>
+  <text x="14" y="168" xml:space="preserve" fill="#FF5A1F" font-weight="bold">&gt; 1. personal  7d 70% (resets 2027-01-02 18:30)</text>
+  <text x="14" y="187" xml:space="preserve" fill="#F4F2EC">  2. work  <tspan fill="#9AA0AA">7d 100% (resets 2027-01-04 09:12)  (active)</tspan></text>
+  <text x="14" y="206" xml:space="preserve" fill="#F4F2EC">  3. spare  <tspan fill="#9AA0AA">no reading yet</tspan></text>
+  <text x="14" y="225" xml:space="preserve" fill="#F4F2EC">  4. Add account</text>
+  <text x="14" y="244" xml:space="preserve" fill="#F4F2EC">  5. Back</text>
+  <text x="14" y="263" xml:space="preserve" fill="#9AA0AA">Up/Down or number, Enter: choose, Esc: back</text>
+</svg>

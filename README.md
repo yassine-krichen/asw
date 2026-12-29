@@ -30,19 +30,14 @@ Using a second account in a coding agent usually means logging out and back in, 
 second config folder with its own history, skills and MCP servers. `asw` keeps one environment
 per agent and swaps only the login.
 
-```text
-> asw
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/menu.svg" alt="The asw main menu: Codex is highlighted and each item has a short grey description" width="100%"></td>
+    <td width="50%" valign="top"><img src="https://raw.githubusercontent.com/yassine-krichen/asw/main/assets/workflows/picker.svg" alt="The Codex account picker showing each account's quota and which one is active" width="100%"></td>
+  </tr>
+</table>
 
-CODING AGENT SWITCHER
-1. Codex
-2. Antigravity
-3. Copilot
-4. OpenCode
-5. Manage accounts
-6. Auto account: off
-7. Tune
-8. Exit
-```
+Type `asw`, pick an agent, pick an account. The pictures are illustrations with made-up accounts.
 
 The hard part is not copying a file. `codex login` and `codex logout` both revoke whatever token
 is live, so a naive switcher destroys the account it just saved. `asw` never lets either run
@@ -64,6 +59,8 @@ over a stored login.
 - **Forwards arguments.** `asw codex exec "Review this project"` runs in the current folder.
 - **Shows quota.** `asw list` and the account pickers show each account's last known usage per
   limit window.
+- **Picks a Copilot account.** The menu chooses which of Copilot's signed-in accounts it starts
+  with. See [Copilot and OpenCode](#copilot-and-opencode).
 - **Optional auto mode.** Off by default. When on, `asw` starts on the account with the most
   headroom and, when a session ends at its limit, continues it on the next one.
 - **Hands over between agents.** When every account of one agent is used up, `asw` writes down
@@ -163,6 +160,13 @@ asw --version
 asw --help
 ```
 
+In a console, pick from a menu with the arrow keys or a number, then Enter; Esc goes back or
+exits. The main and tune menus say in a few grey words what each item does. The account picker
+marks the account that is logged in now `(active)`. `asw` and `asw tune` redraw each menu over
+the last one and wait for a key first when there is something to read; `asw codex` and `asw agy`
+never clear the terminal. `NO_COLOR` turns the colours off. When input or output is not a
+console (pipes, scripts, Git Bash's mintty), menus are plain numbered prompts.
+
 `asw list` prints one table per agent: the active account is marked `*`, then plan (Codex),
 each window as `7d 98% (resets 2026-12-14 22:51)`, and when the account was last used. A window
 whose reset time has passed shows `reset`; an account never run through `asw` shows
@@ -192,10 +196,22 @@ your current account. For `agy`, sign in and then type `/exit`.
 
 ## Copilot and OpenCode
 
-Both are launch-and-continue targets, not switched agents. `asw` stores no login for them, has
-no account picker, shows no quota and never moves to them on its own. Install and sign in with
-the CLI's own commands: GitHub Copilot CLI (`npm install -g @github/copilot`) and OpenCode 2
-(`npm install -g @opencode/cli`).
+Both are launch-and-continue targets. `asw` stores no login for them, shows no quota and never
+moves to them on its own. Install them yourself: GitHub Copilot CLI
+(`npm install -g @github/copilot`) and OpenCode 2 (`npm install -g @opencode/cli`), and sign in
+with the CLI's own commands.
+
+**Copilot accounts.** Once Copilot is signed in, **Copilot** in the `asw` menu lists its
+accounts, marks the active one and offers **Add account** (which runs `copilot login`). Picking
+one changes only `lastLoggedInUser` in Copilot's `config.json`, then starts Copilot. It only
+selects: `asw` never touches the tokens (they stay in the OS keychain) and never rotates between
+accounts. It refuses while `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` is set, and does
+not rewrite a `config.json` that holds a token (use `/user switch` inside Copilot then). With no
+account or a file it cannot read, it just starts Copilot. `asw copilot` with or without
+arguments never shows the picker. Switching has not yet been verified with a second account.
+
+**Manage accounts** lists the Copilot accounts too and can add one. `asw` cannot remove them:
+run `/logout` inside Copilot.
 
 ```powershell
 asw copilot                 # everything after "copilot" goes to Copilot CLI
@@ -205,6 +221,32 @@ asw opencode                # same for OpenCode
 Tried on Windows with Copilot CLI 1.0.129 and OpenCode 2.6.7: both ran a prompt through `asw`,
 and Copilot loads the `tune` rules. The interactive `handoff` screens have not been tried by
 hand yet.
+
+### Your own model proxy in OpenCode
+
+OpenCode can use any server that speaks the OpenAI API, such as a self-hosted FreeLLMAPI. This is
+OpenCode's own setting; `asw` does not read or change it. Add to
+`~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "providers": {
+    "myproxy": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "https://your-server.example/v1" },
+      "models": { "your-model-id": {} }
+    }
+  }
+}
+```
+
+Use a model ID your server offers. Then enter the key, which is not written to that file:
+
+```powershell
+opencode auth login myproxy --method key
+```
+
+Pick `myproxy/your-model-id` as the model in OpenCode.
 
 ## Handoff
 
@@ -242,7 +284,7 @@ continuing.`
 
 ## Tune
 
-`asw tune` is opt-in and off until you use it. It is a numbered menu; every change shows the
+`asw tune` is opt-in and off until you use it. It is a menu; every change shows the
 exact text or line first and asks `[y/N]`, and turning an item off shows what will be removed
 and asks again. An agent that is not installed is skipped and reported. The first two items
 apply to every installed agent: one shows `on` only if all of them have it, and toggling it
@@ -349,6 +391,8 @@ Read this before using it.
 - Never run `codex login`, `codex logout` or `/logout` in either agent. `asw` refuses to forward
   `login` and `logout` to them. Copilot and OpenCode arguments are passed through as they are,
   since `asw` keeps no login of theirs.
+- Picking a Copilot account in the menu rewrites one field, `lastLoggedInUser`, in Copilot's
+  `config.json`. Comments and every other field are kept.
 - `HANDOFF.asw.md` is a plain file in your project holding extracts of a session, with
   best-effort redaction. See [Handoff](#handoff).
 - `asw` opens no network connections itself. After an agy session it runs `agy usage`, which
@@ -389,7 +433,8 @@ nothing. Arguments mentioning that key are refused. API-key auth is not supporte
 `asw tune` also writes outside this folder, only after you confirm: the block in Codex's
 `AGENTS.md`, `tui.status_line` in Codex's `config.toml`, `plugins\asw-tune` under
 `~\.gemini\config`, `instructions\asw-tune.instructions.md` in the Copilot folder, and the block
-in OpenCode's `AGENTS.md`.
+in OpenCode's `AGENTS.md`. Picking a Copilot account in the menu changes `lastLoggedInUser` in
+Copilot's `config.json`.
 
 The one file `asw` writes into your project is `HANDOFF.asw.md` (see [Handoff](#handoff)), with
 its line in `.git/info/exclude`.
@@ -428,7 +473,7 @@ tokens, and a lower cap would cost quality.
 python -m unittest -v
 ```
 
-285 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
+323 tests on temp folders, dummy tokens and an in-memory credential store. They never start the
 real agents. The handoff tests use `git` and are skipped where it matters if it is missing. One
 test writes and deletes a throwaway `AgentSwitcher-test/<random>` entry in
 Credential Manager. Quota files that are damaged are treated as empty, and the tests check that
